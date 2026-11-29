@@ -224,6 +224,15 @@ class TestProcessSamFile:
         assert result_df['alignment_type'].dtype in [int, 'int64', 'int32']
         assert result_df['alignment_score'].dtype in [int, 'int64', 'int32']
 
+    def test_sam_without_sq_lines(self, tmp_path):
+        """Test a SAM with no @SQ lines, as minimap2 writes it with no candidates or targets."""
+        sam_file = tmp_path / "empty_mapping.sam"
+        sam_file.write_text("@PG\tID:minimap2\tPN:minimap2\tVN:2.28-r1209\tCL:minimap2\n")
+        result_df = process_sam_file(str(sam_file))
+
+        assert result_df.empty
+        assert list(result_df.columns) == ['rescue_candidate', 'mapping_hit', 'alignment_type', 'alignment_score']
+
 
 class TestPrepareFastaTranscriptome:
     """Test suite for prepare_fasta_transcriptome function."""
