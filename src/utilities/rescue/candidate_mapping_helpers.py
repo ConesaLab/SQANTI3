@@ -95,8 +95,10 @@ def tags_to_dict(tags):
 
 def process_sam_file(sam_file):
 
-    # Open the SAM file and process it
-    with pysam.AlignmentFile(sam_file, "r") as sam:
+    # Open the SAM file and process it. check_sq=False: with no rescue
+    # candidates or targets, minimap2 writes a SAM without @SQ lines,
+    # which pysam rejects by default; it then yields an empty table.
+    with pysam.AlignmentFile(sam_file, "r", check_sq=False) as sam:
         # Extract candidate-target pairs and alignment type
         data = []
         for read in sam.fetch(until_eof=True):  # Skip header automatically
