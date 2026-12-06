@@ -1,0 +1,170 @@
+"""
+test_sam_to_gff3.py
+
+Unit tests for the SAM to GFF3 converter (convert_sam_to_gff3), its
+parallel blocks, the strand of each transcript (transcript_strand) and the
+strand used by err_correct.
+
+Version: 1.0
+Author: Adrian Berenguer-Agustí (I2SysBio-CSIC)
+Date: 2026-12-06
+"""
+import os
+import sys
+from collections import Counter
+
+import pytest
+from BCBio import GFF as BCBio_GFF
+from Bio import SeqIO
+from Bio.Seq import Seq
+
+main_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+sys.path.insert(0, main_path)
+
+from src.utilities.cupcake.io.BioReaders import (
+    GMAPSAMReader,
+    GMAPSAMRecord,
+    transcript_strand,
+)
+from src.utilities.cupcake.sequence import sam_to_gff3
+from src.utilities.cupcake.sequence.err_correct_w_genome import err_correct
+
+GENOME = os.path.join(main_path, "test/test_data/genome/genome_test.fasta")
+
+# Records cover: plain, reverse, deletion, insertion, clipping, =/X,
+# several introns, secondary and supplementary alignments, unmapped reads,
+# repeated names, names that must be escaped, and XS/ts strand tags.
+SAM_RECORDS = [
+    "r1\t0\tchr22\t20000001\t60\t100M500N100M100S\t*\t0\t0\t*\t*\tts:A:+",
+    "r2\t16\tchr22\t30000001\t60\t70M1D80M\t*\t0\t0\t*\t*",
+    "r3\t0\tchr22\t30500001\t60\t10S50M2I48M300N20=1X29=5H\t*\t0\t0\t*\t*",
+    "r1\t2048\tchr22\t40000001\t60\t200H50M2I48M\t*\t0\t0\t*\t*",
+    "r1\t256\tchr22\t45000001\t0\t100M200S\t*\t0\t0\t*\t*",
+    "u1\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*",
+    "r2\t0\tchr22\t31000001\t60\t50M100N50M200N50M\t*\t0\t0\t*\t*",
+    "r2\t16\tchr22\t32000001\t60\t80M\t*\t0\t0\t*\t*",
+    "odd;name=x%\t0\tchr22\t33000001\t60\t60M40N60M\t*\t0\t0\t*\t*",
+    "g1\t0\tchr22\t34000001\t60\t60M40N60M\t*\t0\t0\t*\t*\tXS:A:-",
+    "g2\t16\tchr22\t35000001\t60\t60M40N60M\t*\t0\t0\t*\t*\tXS:A:?",
+]
+SAM_HEADER = "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr22\tLN:50818468\n"
+
+
+def _write_sam(path, records):
+    """Write a SAM file with the test header and the given records."""
+    path.write_text(SAM_HEADER + "\n".join(records) + "\n")
+    return str(path)
+
+
+def _bcbio_gff3(sam_file, out_file):
+    """Convert with the previous BCBio-based code, as the reference."""
+    skipped = Counter()
+    with open(out_file, "w") as f:
+        reader = GMAPSAMReader(sam_file, True, skip_non_primary=True)
+        BCBio_GFF.write(sam_to_gff3.mapped_gff3_recs(reader, "test", skipped, Counter()), f)
+    return skipped["unmapped"]
+
+
+class TestTranscriptStrand:
+    """Test suite for transcript_strand."""
+
+    @pytest.mark.parametrize("flag, ts, xs, source, expected", [
+        ("+", None, None, "tag", "+"),
+        ("-", None, None, "tag", "-"),
+        ("+", "+", None, "tag", "+"),
+        ("-", "+", None, "tag", "-"),
+        ("+", "-", None, "tag", "-"),   # ts is relative to the read
+        ("-", "-", None, "tag", "+"),
+        ("+", "?", None, "tag", "+"),   # ambiguous ts: back to the flag
+        ("+", None, "-", "tag", "-"),   # XS is absolute
+        ("-", None, "+", "tag", "+"),
+        ("-", None, "?", "tag", "-"),
+        ("+", "-", "+", "tag", "-"),    # ts takes precedence over XS
+        ("+", "-", None, "flag", "+"),
+        ("-", None, "+", "flag", "-"),
+    ])
+    def test_strand(self, flag, ts, xs, source, expected):
+        assert transcript_strand(flag, ts, xs, source) == expected
+
+
+class TestCigarExons:
+    """_cigar_exons gives the same segments as GMAPSAMRecord.parse_cigar."""
+
+    @pytest.mark.parametrize("cigar", [
+        "100M", "100M500N100M100S", "70M1D80M", "10S50M2I48M300N20=1X29=5H",
+        "50M100N50M200N50M", "5S20M3D10M1000N2I30M7H", "100M0N50M",
+    ])
+    def test_same_as_parse_cigar(self, cigar):
+        record = GMAPSAMRecord(None)
+        expected = [tuple(seg) for seg in record.parse_cigar(cigar, 999)]
+        assert sam_to_gff3._cigar_exons(cigar, 999) == expected
+
+    def test_padding_is_rejected(self):
+        with pytest.raises(ValueError):
+            sam_to_gff3._cigar_exons("10M2P10M", 0)
+
+
+class TestConvertSamToGff3:
+    """The new converter writes the same GFF3 as the BCBio-based one."""
+
+    def test_identical_to_bcbio(self, tmp_path):
+        sam = _write_sam(tmp_path / "in.sam", SAM_RECORDS)
+        ref = tmp_path / "ref.gff3"
+        new = tmp_path / "new.gff3"
+        assert sam_to_gff3.convert_sam_to_gff3(sam, str(new), source="test") \
+            == _bcbio_gff3(sam, str(ref)) == 1
+        assert new.read_text() == ref.read_text()
+        assert "ID=r2_dup2;" in new.read_text()
+        assert "ID=odd%3Bname%3Dx%25;" in new.read_text()
+
+    def test_blocks_give_the_same_output(self, tmp_path, monkeypatch):
+        # Many copies of the records so that every block gets some, and
+        # blocks whose limits fall in the middle of a line.
+        sam = _write_sam(tmp_path / "in.sam", SAM_RECORDS * 50)
+        one = tmp_path / "one.gff3"
+        sam_to_gff3.convert_sam_to_gff3(sam, str(one), source="test", cpus=1)
+        monkeypatch.setattr(sam_to_gff3, "_MIN_PARALLEL_BYTES", 0)
+        for cpus in (2, 3, 7):
+            many = tmp_path / f"many_{cpus}.gff3"
+            n_unmapped = sam_to_gff3.convert_sam_to_gff3(
+                sam, str(many), source="test", cpus=cpus)
+            assert n_unmapped == 50
+            assert many.read_text() == one.read_text()
+        assert not [f for f in os.listdir(tmp_path) if ".part" in f]
+
+    def test_ts_tag_flips_the_strand(self, tmp_path):
+        sam = _write_sam(tmp_path / "in.sam", [
+            "t1\t16\tchr22\t20000001\t60\t100M500N100M\t*\t0\t0\t*\t*\tts:A:-"])
+        tag = tmp_path / "tag.gff3"
+        flag = tmp_path / "flag.gff3"
+        sam_to_gff3.convert_sam_to_gff3(sam, str(tag), source="test", strand_source="tag")
+        sam_to_gff3.convert_sam_to_gff3(sam, str(flag), source="test", strand_source="flag")
+        assert {line.split("\t")[6] for line in tag.read_text().splitlines()[1:]
+                if not line.startswith("#")} == {"+"}
+        assert {line.split("\t")[6] for line in flag.read_text().splitlines()[1:]
+                if not line.startswith("#")} == {"-"}
+
+    def test_empty_input(self, tmp_path):
+        sam = tmp_path / "empty.sam"
+        sam.write_text(SAM_HEADER)
+        out = tmp_path / "out.gff3"
+        assert sam_to_gff3.convert_sam_to_gff3(str(sam), str(out), source="test") == 0
+        assert out.read_text() == "##gff-version 3\n"
+
+
+class TestErrCorrectStrand:
+    """err_correct orients the corrected sequence like the GTF."""
+
+    def test_ts_minus_gives_reverse_complement(self, tmp_path):
+        genome = {r.id: r for r in SeqIO.parse(GENOME, "fasta")}
+        chrom = next(iter(genome))
+        sam = tmp_path / "in.sam"
+        sam.write_text(f"@SQ\tSN:{chrom}\tLN:{len(genome[chrom])}\n"
+                       f"t1\t0\t{chrom}\t1001\t60\t50M100N50M\t*\t0\t0\t*\t*\tts:A:-\n")
+        seqs = {}
+        for source in ("tag", "flag"):
+            out = tmp_path / f"{source}.fasta"
+            err_correct(GENOME, str(sam), str(out), genome_dict=genome,
+                        strand_source=source)
+            seqs[source] = str(next(SeqIO.parse(str(out), "fasta")).seq)
+        assert seqs["tag"] == str(Seq(seqs["flag"]).reverse_complement())

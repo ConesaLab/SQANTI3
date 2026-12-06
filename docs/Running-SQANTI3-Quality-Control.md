@@ -60,7 +60,7 @@ The SQANTI3 quality control script accepts the following arguments:
 ```bash
 usage: sqanti3_qc.py [-h] --isoforms ISOFORMS --refGTF REFGTF --refFasta REFFASTA [--min_ref_len MIN_REF_LEN] [--fasta]
                      [--genename] [--novel_gene_prefix NOVEL_GENE_PREFIX] [-s SITES] [-w WINDOW]
-                     [--aligner_choice {minimap2,deSALT,gmap,uLTRA}] [-x GMAP_INDEX] [--include_ORF] [--orf_input ORF_INPUT]
+                     [--aligner_choice {minimap2,deSALT,gmap,uLTRA}] [-x GMAP_INDEX] [--strand_source {tag,flag}] [--include_ORF] [--orf_input ORF_INPUT]
                      [--psauron_threshold PSAURON_THRESHOLD] [--short_reads SHORT_READS] [--SR_bam SR_BAM]
                      [--CAGE_peak CAGE_PEAK] [--polyA_motif_list POLYA_MOTIF_LIST] [--polyA_peak POLYA_PEAK]
                      [--phyloP_bed PHYLOP_BED] [-e EXPRESSION] [-c COVERAGE] [-fl FL_COUNT] [--counts_design COUNTS_DESIGN] [--min_expression MIN_EXPRESSION] [--isoAnnotLite] [--gff3 GFF3]
@@ -101,6 +101,9 @@ Aligner and mapping options:
                         Select your aligner of choice: minimap2, deSALT, gmap, uLTRA (default: minimap2)
   -x GMAP_INDEX, --gmap_index GMAP_INDEX
                         Path and prefix of the reference index created by gmap_build. Mandatory if using GMAP .
+  --strand_source {tag,flag}
+                        Strand given to each aligned isoform: 'tag' uses the transcript strand tag (ts from minimap2, XS from
+                        other aligners) and the SAM flag when there is no tag; 'flag' always uses the SAM flag (default: tag)
 
 ORF prediction:
   --include_ORF         Include ORF prediction.

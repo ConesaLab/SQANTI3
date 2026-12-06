@@ -23,6 +23,7 @@ def qc_argparse():
     apa = ap.add_argument_group("Aligner and mapping options")
     apa.add_argument("--aligner_choice", choices=['minimap2', 'deSALT', 'gmap', "uLTRA"], default='minimap2', help="Select your aligner of choice: minimap2, deSALT, gmap, uLTRA (default: %(default)s)")
     apa.add_argument('-x','--gmap_index', help='Path and prefix of the reference index created by gmap_build. Mandatory if using GMAP .')
+    apa.add_argument("--strand_source", choices=['tag', 'flag'], default='tag', help="Strand given to each aligned isoform: 'tag' uses the transcript strand tag (ts from minimap2, XS from other aligners) and the SAM flag when there is no tag; 'flag' always uses the SAM flag (default: %(default)s)")
 
     # ORF prediction
     apo = ap.add_argument_group("ORF prediction")

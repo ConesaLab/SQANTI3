@@ -256,10 +256,13 @@ def sequence_correction(
     isoforms: str,
     aligner_choice: str,
     gmap_index: Optional[str] = None,
-    annotation: Optional[str] = None
+    annotation: Optional[str] = None,
+    strand_source: str = "tag"
     ) -> None:
     """
     Use the reference genome to correct the sequences (unless a pre-corrected GTF is given)
+
+    strand_source: "tag" or "flag", how aligned isoforms are oriented (see BioReaders.transcript_strand)
     """
     qc_logger.info("**** Correcting sequences")
     corrGTF, corrSAM, corrFASTA, _ , _ = get_corr_filenames(outdir, output)
@@ -291,10 +294,11 @@ def sequence_correction(
             os.remove(isoforms)
 
             # error correct the genome (input: corrSAM, output: corrFASTA)
-            err_correct(genome, corrSAM, corrFASTA, genome_dict=genome_dict)
+            err_correct(genome, corrSAM, corrFASTA, genome_dict=genome_dict, strand_source=strand_source)
             qc_logger.debug(f"The corrected fasta file has been written to: {corrFASTA}")
             # convert SAM to GFF --> GTF
-            n_skipped = convert_sam_to_gff3(corrSAM, f'{corrGTF}.tmp', source=os.path.basename(genome).split('.')[0])  # convert SAM to GFF3
+            n_skipped = convert_sam_to_gff3(corrSAM, f'{corrGTF}.tmp', source=os.path.basename(genome).split('.')[0],
+                                            cpus=n_cpu, strand_source=strand_source)  # convert SAM to GFF3
             qc_logger.info(f"Skipped {n_skipped} unmapped SAM records when converting the alignments to GTF.")
         else:
             qc_logger.info("Skipping aligning of sequences because GTF file was provided.")
