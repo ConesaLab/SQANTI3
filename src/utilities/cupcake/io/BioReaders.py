@@ -9,6 +9,33 @@ import pysam
 
 Interval = namedtuple('Interval', ['start', 'end'])
 
+def transcript_strand(flag_strand: str, ts_tag: str | None, xs_tag: str | None,
+                      strand_source: str) -> str:
+    """Decide the transcript strand of an alignment.
+
+    Args:
+        flag_strand: Strand of the alignment in the SAM flag ("+" or "-").
+        ts_tag: Value of minimap2's ts:A tag, or None. It is relative to
+            the alignment: "-" means the transcript is on the strand
+            opposite to the aligned read.
+        xs_tag: Value of the XS:A tag written by other aligners, or None.
+            It is the strand of the transcript itself.
+        strand_source: "tag" uses ts, then XS, then the flag; "flag"
+            always uses the flag.
+
+    Returns:
+        "+" or "-".
+    """
+    result = flag_strand
+    if strand_source == "tag":
+        if ts_tag in ("+", "-"):
+            if ts_tag == "-":
+                result = "-" if flag_strand == "+" else "+"
+        elif xs_tag in ("+", "-"):
+            result = xs_tag
+
+    return result
+
 class SimpleSAMReader:
     """
     A simplified SAM reader meant for speed. Skips CIGAR & FLAG parsing; identity/coverage calculation.
@@ -420,6 +447,9 @@ class GMAPSAMRecord(SAMRecord):
         raw = record_line.split('\t')
         self.qID = raw[0]
         self.sID = raw[2]
+        # Strand tags, used by transcript_strand
+        self.ts_tag = None
+        self.xs_tag = None
         if self.sID == '*': # means no match! STOP here
             return
         self.sStart = int(raw[3]) - 1
@@ -433,8 +463,11 @@ class GMAPSAMRecord(SAMRecord):
             if x.startswith('NM:i:'): # number of non-matches
                 self.num_nonmatches = int(x[5:])
                 self.identity = 1. - (self.num_nonmatches * 1. / (self.num_del + self.num_ins + self.num_mat_or_sub))
+            elif x.startswith('ts:A:'): # transcript strand relative to the read (minimap2)
+                self.ts_tag = x[5:]
             elif x.startswith('XS:A:'): # strand information
                 _s = x[5:]
+                self.xs_tag = _s
                 if _s!='?':
                     self._flag_strand = self.flag.strand # serve as backup for debugging
                     self.flag = SAMRecord.SAMflag(self.flag.is_paired, _s, self.flag.PE_read_num,

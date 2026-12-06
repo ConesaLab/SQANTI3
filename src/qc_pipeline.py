@@ -54,7 +54,8 @@ def run(args, genome_dict=None, reference=None):
     ## correction of sequences and ORF prediction (if gtf provided instead of fasta file, correction of sequences will be skipped)
     sequence_correction(args.dir, args.output, args.cpus, args.chunks, args.fasta,
                         genome_dict, badstrandGTF, args.refFasta, args.isoforms, args.aligner_choice,
-                        gmap_index=args.gmap_index, annotation=args.refGTF)
+                        gmap_index=args.gmap_index, annotation=args.refGTF,
+                        strand_source=args.strand_source)
     
     cdsDict = predictORF(args.dir, args.include_ORF, args.orf_input, 
                          corrFASTA, corrORF,args.psauron_threshold, args.cpus)

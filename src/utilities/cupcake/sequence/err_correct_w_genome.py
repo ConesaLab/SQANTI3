@@ -15,7 +15,13 @@ from src.utilities.cupcake.io import BioReaders
 #output_err_corrected_fasta = 'isoseq_flnc.genome_corrected.fasta'
 # ##################################
 
-def err_correct(genome_file, sam_file, output_err_corrected_fasta, genome_dict=None):
+def err_correct(genome_file, sam_file, output_err_corrected_fasta, genome_dict=None, strand_source="tag"):
+    """
+    Write the genome sequence of the exons of each primary alignment.
+
+    :param strand_source: "tag" or "flag", see BioReaders.transcript_strand. Use the same
+        value as for the GTF, so that the corrected FASTA and the GTF agree on the strand.
+    """
     if genome_dict is None:
         genome_dict = {}
         for r in SeqIO.parse(open(genome_file), 'fasta'):
@@ -27,7 +33,8 @@ def err_correct(genome_file, sam_file, output_err_corrected_fasta, genome_dict=N
     reader = BioReaders.GMAPSAMReader(sam_file, True, skip_non_primary=True)
     for r in reader:
         if r.sID == '*': continue
-        seq = sp.consistute_genome_seq_from_exons(genome_dict, r.sID, r.segments, r.flag.strand)
+        strand = BioReaders.transcript_strand(r._flag_strand, r.ts_tag, r.xs_tag, strand_source)
+        seq = sp.consistute_genome_seq_from_exons(genome_dict, r.sID, r.segments, strand)
         f.write(">{0}\n{1}\n".format(r.qID, seq))
 
     f.close()
