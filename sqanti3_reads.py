@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-import subprocess, os, sys, glob
+import subprocess, os, sys, fnmatch
 import pandas as pd
 import hashlib
 
@@ -98,9 +98,79 @@ def _run_qc_cmd(cmd):
     # literal arguments and cannot break the command or inject anything.
     subprocess.check_call(cmd)
 
+def _matches_file_acc(file_name: str, file_acc: str, extension: str) -> bool:
+    """Tell whether a file name belongs to a file accession.
+
+    The name must be the accession followed by the extension
+    (sample1.fastq), or by a non-alphanumeric separator and any suffix
+    (sample_A_pass.fastq). The separator stops sample1 from matching
+    sample10.fastq. If the accession already ends in a separator, any
+    suffix is accepted.
+
+    Args:
+        file_name: Base name of the file.
+        file_acc: File accession from the design file.
+        extension: fnmatch pattern of the extension, e.g. ".fastq".
+
+    Returns:
+        True if the file belongs to the accession.
+    """
+    suffix = file_name[len(file_acc):]
+    result = (
+        file_name.startswith(file_acc)
+        and fnmatch.fnmatchcase(suffix, f"*{extension}")
+        and (not file_acc[-1].isalnum() or not suffix[0].isalnum())
+    )
+
+    return result
+
+def _find_sample_file(input_dir: str, file_acc: str, extension: str,
+                      design_accs: list[str]) -> str | None:
+    """Find the input file of one sample in the raw data directory.
+
+    Files that belong to a longer accession of the design are left to
+    that sample, so sample_A does not take sample_A_rep2_pass.fastq when
+    sample_A_rep2 is also in the design. The accession is compared as
+    plain text, so glob characters in it ([, *, ?) have no effect.
+
+    Args:
+        input_dir: Directory with the FASTQ/GTF files of the samples.
+        file_acc: File accession of the sample.
+        extension: fnmatch pattern of the extension, e.g. ".fastq".
+        design_accs: File accessions of all the samples in the design.
+
+    Returns:
+        Path to the only file of the sample, or None if there is none.
+
+    Raises:
+        SystemExit: If several files match, since picking one of them
+            would be arbitrary.
+    """
+    longer_accs = [acc for acc in design_accs
+                   if acc != file_acc and acc.startswith(file_acc)]
+    file_names = os.listdir(input_dir) if os.path.isdir(input_dir) else []
+    candidates = sorted(
+        name for name in file_names
+        if _matches_file_acc(name, file_acc, extension)
+        and not any(_matches_file_acc(name, acc, extension)
+                    for acc in longer_accs)
+        and os.path.isfile(os.path.join(input_dir, name))
+    )
+    if len(candidates) > 1:
+        reads_logger.error(
+            f"ERROR: Several files in {input_dir} match the file_acc "
+            f"{file_acc} ({', '.join(candidates)}). Rename them or use a "
+            "more specific file_acc in the design file."
+        )
+        sys.exit(-1)
+    result = os.path.join(input_dir, candidates[0]) if candidates else None
+
+    return result
+
 def get_method_runSQANTI3(args, df):
 
     qc_cmds = []
+    design_accs = df['file_acc'].astype(str).tolist()
     for index, row in df.iterrows():
         file_acc = row['file_acc']
         sampleID = row['sampleID']
@@ -131,81 +201,71 @@ def get_method_runSQANTI3(args, df):
                          reads_logger.debug(f"Directory found but files missing:\n  Class: {os.path.isfile(classification_file_path)}\n  Junc: {os.path.isfile(junction_file_path)}")
         
         # Check for .gtf or .gff file
-        gtf_pattern = os.path.join(args.input_dir, f"{file_acc}*.g*f")
-        reads_logger.debug(gtf_pattern)
-        try:
-            gtf_files = glob.glob(gtf_pattern)[0]
-        except IndexError:
-            pass
-        else:
-            if os.path.isfile(gtf_files):
-                if not args.refFasta or os.path.isfile(args.refFasta) is False:
-                    reads_logger.error(f'[ERROR] You inputted gtf files to run SQANTI3 but no reference genome FASTA')
-                    sys.exit(-1)
-                if os.path.isfile(args.refGTF) is False:
-                    reads_logger.error(f'[ERROR] You inputted gtf files to run SQANTI3 but no reference annotation GTF')
-                    sys.exit(-1)
-                if args.verbose:
-                    reads_logger.debug(f'[INFO] You inputted gtfs, we will run sqanti_reads in simple mode for sample {gtf_files}')
-                
-                # Update output directory to be args.OUTPUT instead of args.dir.
-                # Built as an argv list (not a shell string) so it can be run without a
-                # shell — see _run_qc_cmd.
-                cmd_sqanti = [
-                    "python", f"{sqantiqcPath}/sqanti3_qc.py",
-                    "--isoforms", gtf_files,
-                    "--refGTF", args.refGTF,
-                    "--refFasta", args.refFasta,
-                    "--min_ref_len", str(args.min_ref_len),
-                    "--aligner_choice", args.aligner_choice,
-                    "-t", str(args.cpus),
-                    "-d", f"{args.OUTPUT}/{file_acc}",
-                    "-o", sampleID,
-                    "-s", str(args.sites),
-                    "-n", str(args.chunks),
-                ]
+        gtf_files = _find_sample_file(args.input_dir, str(file_acc), ".g*f", design_accs)
+        reads_logger.debug(gtf_files)
+        if gtf_files is not None:
+            if not args.refFasta or os.path.isfile(args.refFasta) is False:
+                reads_logger.error(f'[ERROR] You inputted gtf files to run SQANTI3 but no reference genome FASTA')
+                sys.exit(-1)
+            if os.path.isfile(args.refGTF) is False:
+                reads_logger.error(f'[ERROR] You inputted gtf files to run SQANTI3 but no reference annotation GTF')
+                sys.exit(-1)
+            if args.verbose:
+                reads_logger.debug(f'[INFO] You inputted gtfs, we will run sqanti_reads in simple mode for sample {gtf_files}')
+            
+            # Update output directory to be args.OUTPUT instead of args.dir.
+            # Built as an argv list (not a shell string) so it can be run without a
+            # shell — see _run_qc_cmd.
+            cmd_sqanti = [
+                "python", f"{sqantiqcPath}/sqanti3_qc.py",
+                "--isoforms", gtf_files,
+                "--refGTF", args.refGTF,
+                "--refFasta", args.refFasta,
+                "--min_ref_len", str(args.min_ref_len),
+                "--aligner_choice", args.aligner_choice,
+                "-t", str(args.cpus),
+                "-d", f"{args.OUTPUT}/{file_acc}",
+                "-o", sampleID,
+                "-s", str(args.sites),
+                "-n", str(args.chunks),
+            ]
 
-                qc_cmds.append(cmd_sqanti)
-                continue
+            qc_cmds.append(cmd_sqanti)
+            continue
 
         # Check for .fastq files
-        fastq_pattern = os.path.join(args.input_dir, f"{file_acc}*.fastq")
-        try:
-            fastq_files = glob.glob(fastq_pattern)[0]
-        except IndexError:
-            pass
-        else:
-            if os.path.isfile(fastq_files):
-                if not args.refFasta or os.path.isfile(args.refFasta) is False:
-                    reads_logger.error(f'[ERROR] You inputted fastq files to map but no reference genome FASTA')
-                    sys.exit(-1)
-                if os.path.isfile(args.refGTF) is False:
-                    reads_logger.error(f'[ERROR] You inputted fastq files to map but no reference annotation GTF')
-                    sys.exit(-1)
-                if args.verbose:
-                    reads_logger.debug(f'[INFO] You inputted reads, we will run sqanti_reads in simple mode for sample {fastq_files}')
+        fastq_files = _find_sample_file(args.input_dir, str(file_acc), ".fastq", design_accs)
+        if fastq_files is not None:
+            if not args.refFasta or os.path.isfile(args.refFasta) is False:
+                reads_logger.error(f'[ERROR] You inputted fastq files to map but no reference genome FASTA')
+                sys.exit(-1)
+            if os.path.isfile(args.refGTF) is False:
+                reads_logger.error(f'[ERROR] You inputted fastq files to map but no reference annotation GTF')
+                sys.exit(-1)
+            if args.verbose:
+                reads_logger.debug(f'[INFO] You inputted reads, we will run sqanti_reads in simple mode for sample {fastq_files}')
 
-                # Update output directory to be args.OUTPUT instead of args.dir.
-                # Built as an argv list (not a shell string) so it can be run without a
-                # shell — see _run_qc_cmd.
-                cmd_sqanti = [
-                    "python", f"{sqantiqcPath}/sqanti3_qc.py",
-                    "--isoforms", fastq_files,
-                    "--refGTF", args.refGTF,
-                    "--refFasta", args.refFasta,
-                    "--min_ref_len", str(args.min_ref_len),
-                    "--aligner_choice", args.aligner_choice,
-                    "-t", str(args.cpus),
-                    "-d", f"{args.OUTPUT}/{file_acc}",
-                    "-o", sampleID,
-                    "-s", str(args.sites),
-                    "-n", str(args.chunks),
-                    "--fasta",
-                ]
+            # Update output directory to be args.OUTPUT instead of args.dir.
+            # Built as an argv list (not a shell string) so it can be run without a
+            # shell — see _run_qc_cmd.
+            cmd_sqanti = [
+                "python", f"{sqantiqcPath}/sqanti3_qc.py",
+                "--isoforms", fastq_files,
+                "--refGTF", args.refGTF,
+                "--refFasta", args.refFasta,
+                "--min_ref_len", str(args.min_ref_len),
+                "--aligner_choice", args.aligner_choice,
+                "-t", str(args.cpus),
+                "-d", f"{args.OUTPUT}/{file_acc}",
+                "-o", sampleID,
+                "-s", str(args.sites),
+                "-n", str(args.chunks),
+                "--fasta",
+            ]
 
-                reads_logger.debug(cmd_sqanti)
-                qc_cmds.append(cmd_sqanti)
-                continue
+            reads_logger.debug(cmd_sqanti)
+            qc_cmds.append(cmd_sqanti)
+            continue
 
         # If none of the conditions are met, raise an error
         reads_logger.error(f"ERROR: The file_acc you included in your design file ({file_acc}) does not correspond to .fastq, .gtf or directories with junctions and classification files in the {args.sqanti_dirs} or {args.input_dir} directory")
