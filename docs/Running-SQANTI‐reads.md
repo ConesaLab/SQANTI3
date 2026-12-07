@@ -65,12 +65,12 @@ python sqanti3_reads.py --design design.csv --refGTF hg38.ensGene.gtf --sqanti_d
 ### SQANTI-reads (minimum) _simple_ mode.  
 In the _simple_ mode, SQANTI-reads takes as (minimum) input a design CSV file with a column **sampleID** that includes the names of the samples (as we want them to be represented in the output), and a column **file_acc** with the name of the FASTQ, BAM/SAM or GTF/GFF files. It also requires the reference genome fasta, and reference annotation gtf.
 
-When running in _simple_ mode, it will call SQANTI3-QC pipeline sequentially for each sample to:  
+When running in _simple_ mode, it will call SQANTI3-QC pipeline for each sample to:  
 - If FASTQ files (plain or gzipped) or unaligned BAM files (such as PacBio FL BAMs, without `@SQ` header lines) were inputted, call SQANTI3-QC and first map using minimap2 (by default, but can be changed to uLTRA; the minimap2 options can be changed with `--minimap2_preset` and `--minimap2_args`, e.g. `--minimap2_args='-ub'` for ONT reads of unknown orientation, see [minimap2 options](Running-SQANTI3-Quality-Control.md)), and second transform to GTF for isoform classification.  
 - If BAM/SAM files with the reads already aligned to the genome were inputted, call SQANTI3-QC with them instead of mapping (see [BAM/SAM input](Running-SQANTI3-Quality-Control.md)). If a sample has both a BAM/SAM and a FASTQ file, the BAM/SAM is used. The strand of each read is taken as set by `--strand_source` (default `tag`: the `ts` tag of minimap2 `-ax splice`).
 - If GTF files were inputted, it will call SQANTI3-QC directly for isoform classification.  
 
-The samples run one after the other unless `-j/--jobs` is given: with `-j 4`, four samples run at the same time, each with `--cpus` threads, so up to `jobs × cpus` cores are used. When two or more samples are aligned with minimap2, the genome index is built only once, in the output directory, shared by all of them and removed at the end; a prebuilt index can be given with `--minimap2_index`.
+`-t/--cpus` is the CPU budget of the whole run, limited to the CPUs the process may use (for example, its SLURM allocation or the CPUs a workflow manager gives the task). By default (`-j auto`) as many samples as CPUs run at the same time, up to the number of samples, and each gets an equal share of the budget; with `-n auto` (default) each sample is split in as many chunks as CPUs it gets, so that the CPUs are used even when there are fewer samples than CPUs. A number given to `-j` caps the samples at once, and a number given to `-n` sets the chunks of every sample. A new sample starts only while the memory in use (that of the job, when it has a limit) stays below 85 %. On Linux, the genome is read and the reference annotation parsed once for all the samples, which share them in memory. The per-sample SQANTI3-QC report is not made, since the SQANTI-reads report covers all the samples. When two or more samples are aligned with minimap2, the genome index is built only once, in the output directory, shared by all of them and removed at the end; a prebuilt index can be given with `--minimap2_index`.
   
 Once the SQANTI3-QC pipeline is run within SQANTI-reads, it will automatically fill two columns in the design CSV file, **classification_file** and **junction_file**. These columns will include the names of the files generated for each **sampleID**. Each of these generated classification and junction files, will be stored within one sub-directory per sample, named as the **file_acc**. Next, it will calculate all the SQANTI-reads metrics. Finally, it will generate the plots and tables summarizing the metrics results.
 
@@ -228,15 +228,20 @@ Visualization options:
   --skip_plots          Skip the plotting step
 
 Performance options:
-  -t CPUS, --cpus CPUS  Number of threads used during alignment by aligners.
-                        Default: 10
+  -t CPUS, --cpus CPUS  Number of CPUs of the whole run, limited to those the
+                        process may use (e.g. its SLURM allocation). They are
+                        shared among the samples processed at the same time
+                        and the chunks of each sample. Default: 10
   -n CHUNKS, --chunks CHUNKS
-                        Number of chunks to split SQANTI3 analysis in for
-                        speed up. Default: 1
-  -j JOBS, --jobs JOBS  Number of samples to process in parallel (UJC hashing,
-                        and per-sample SQANTI3-QC in simple mode). Note: each
-                        parallel QC job still uses --cpus alignment threads, so
-                        peak cores ~= jobs*cpus. Default: 1 (serial)
+                        Number of chunks to split the SQANTI3-QC of each
+                        sample in. auto: as many as CPUs the sample gets, so
+                        that all the CPUs are used when there are fewer
+                        samples than CPUs. Default: auto
+  -j JOBS, --jobs JOBS  Maximum number of samples processed at the same time
+                        (per-sample SQANTI3-QC and UJC hashing). auto: as many
+                        as CPUs, up to the number of samples. A new sample
+                        starts only while memory use stays below 85%. Default:
+                        auto
 
 Optional arguments:
   --verbose             If verbose is run, it will print all steps, by default

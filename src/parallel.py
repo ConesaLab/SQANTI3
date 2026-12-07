@@ -214,6 +214,62 @@ def chunk_cpu_plan(cpus, n_chunks, available_cpus):
     max_workers = max(1, min(budget, n_chunks))
     return max_workers, max(1, budget // max_workers)
 
+def available_cpu_count():
+    """
+    Number of CPUs this process may use: those of its affinity mask (a SLURM
+    allocation, a container limited with --cpuset-cpus, taskset...) when the
+    system tells it, or else every CPU of the machine.
+    """
+    if hasattr(os, 'sched_getaffinity'):
+        result = len(os.sched_getaffinity(0))
+    else:
+        result = psutil.cpu_count(logical=True) or 1
+    return result
+
+def run_workers(workers, max_workers, shared_inputs):
+    """
+    Run each worker in its own process, at most max_workers at the same time,
+    starting a new one only while the memory in use, against the job's limit
+    when there is one, stays below 85 % (or when none is running).
+
+    :param workers: list of (label, function, arguments) to run as function(*arguments)
+    :param max_workers: number of workers that may run at the same time (at least 1)
+    :param shared_inputs: whether the workers share inputs already read by this
+                          process (forked workers); otherwise each reads its own
+                          and the launches are spaced to let memory settle
+    :raises RuntimeError: if any worker ends with a non-zero exit code
+    """
+    pending = list(workers)
+    active = []
+    launched = []
+    while pending or active:
+        active = [(label, p) for label, p in active if p.is_alive()]
+        mem_percent = memory_use_percent()
+        can_launch_mem = mem_percent < 85 or len(active) == 0
+        if pending and len(active) < max_workers and can_launch_mem:
+            label, target, target_args = pending.pop(0)
+            qc_logger.info(f"Launching worker on {label} (Active workers: {len(active)+1}, "
+                           f"Mem usage: {mem_percent}%)")
+            p = Process(target=target, args=target_args)
+            p.start()
+            active.append((label, p))
+            launched.append((label, p))
+            # Brief pause to let memory initialize before spawning another worker.
+            # Only a worker that reads its own genome and reference needs it
+            if not shared_inputs:
+                time.sleep(2)
+        else:
+            # Wait for resources to free up: until a worker ends, checking
+            # again at least every second
+            wait([p.sentinel for _, p in active], timeout=1)
+    failed = []
+    for label, p in launched:
+        p.join()
+        if p.exitcode != 0:
+            failed.append(label)
+    if failed:
+        raise RuntimeError(f"These runs failed: {', '.join(failed)}. See their logs.")
+
 def read_shared_inputs(args):
     """
     Read the genome and parse the reference annotation once for all the chunks.
@@ -333,62 +389,21 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
     else:
         split_outs = split_aligned_input(args, SPLIT_ROOT_DIR, genome_dict)
 
-    pools = []
-    
     # -t is the CPU budget of the whole run, and only the CPUs this process
     # may use count, such as a SLURM allocation, not every CPU of the machine
-    if hasattr(os, 'sched_getaffinity'):
-        available_cpus = len(os.sched_getaffinity(0))
-    else:
-        available_cpus = psutil.cpu_count(logical=True) or 1
-    max_workers, chunk_cpus = chunk_cpu_plan(args.cpus, len(split_outs), available_cpus)
+    max_workers, chunk_cpus = chunk_cpu_plan(args.cpus, len(split_outs), available_cpu_count())
     qc_logger.info(f"Running up to {max_workers} chunks at the same time with {chunk_cpus} CPUs each")
 
-    pending_tasks = list(enumerate(split_outs))
-    active_processes = []
-
-    while pending_tasks or active_processes:
-        # Keep only alive processes
-        active_processes = [p for p in active_processes if p.is_alive()]
-        
-        # Check memory, against the job's limit when there is one. We need to
-        # reserve some overhead (e.g., >15% free memory) for each new chunk
-        mem_percent = memory_use_percent()
-        can_launch_mem = mem_percent < 85  or len(active_processes) == 0
-        
-        # max_workers is at least 1, so a worker can always start when none is running
-        can_launch_cpu = len(active_processes) < max_workers
-
-        # Launch next chunk if resources are safe
-        if pending_tasks and can_launch_cpu and can_launch_mem:
-            i, (d, x) = pending_tasks.pop(0)
-            qc_logger.info(f"Launching worker on {x} (Active workers: {len(active_processes)+1}, Mem usage: {mem_percent}%)")
-            
-            args2 = copy.deepcopy(args)
-            args2.isoforms = x
-            args2.novel_gene_prefix = str(i)
-            args2.dir = d
-            args2.report = 'skip'
-            args2.cpus = chunk_cpus
-            
-            p = Process(target=run, args=(args2, genome_dict, reference))
-            p.start()
-            
-            active_processes.append(p)
-            pools.append(p)
-            
-            # Brief pause to let memory initialize before spawning another chunk.
-            # Only a worker that reads its own genome and reference needs it;
-            # forked workers share those of this process
-            if genome_dict is None:
-                time.sleep(2)
-        else:
-            # Wait for resources to free up: until a worker ends, checking
-            # again at least every second
-            wait([p.sentinel for p in active_processes], timeout=1)
-
-    for p in pools:
-        p.join()
+    workers = []
+    for i, (d, x) in enumerate(split_outs):
+        args2 = copy.deepcopy(args)
+        args2.isoforms = x
+        args2.novel_gene_prefix = str(i)
+        args2.dir = d
+        args2.report = 'skip'
+        args2.cpus = chunk_cpus
+        workers.append((f"chunk {x}", run, (args2, genome_dict, reference)))
+    run_workers(workers, max_workers, shared_inputs=genome_dict is not None)
     return [d for (d,x) in split_outs]
 
 def concat_tables(in_files, out_file):

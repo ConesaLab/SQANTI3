@@ -1,6 +1,24 @@
 import argparse
 from src.config import __reads_version__
 
+def auto_or_positive_int(value):
+    """
+    Parse a value that is either 'auto' or a positive integer.
+
+    :param value: the text given on the command line
+    :return: 'auto' or the integer
+    :raises argparse.ArgumentTypeError: if the value is neither
+    """
+    result = value
+    if value != 'auto':
+        try:
+            result = int(value)
+        except ValueError:
+            result = 0
+        if result < 1:
+            raise argparse.ArgumentTypeError(f"expected 'auto' or a positive integer, got '{value}'")
+    return result
+
 def reads_argparser():
     #arguments
     parser = argparse.ArgumentParser(description="Structural and Quality Annotation of Novel Transcript Isoforms")
@@ -45,9 +63,9 @@ def reads_argparser():
     pv.add_argument('--skip_plots', dest="SKIPPLOTS", action='store_true', help='Skip the plotting step')
 
     pp = parser.add_argument_group("Performance options")
-    pp.add_argument('-t', '--cpus', default=10, type=int, help='\t\tNumber of threads used during alignment by aligners. Default: 10')
-    pp.add_argument('-n', '--chunks', default=1, type=int, help='\t\tNumber of chunks to split SQANTI3 analysis in for speed up. Default: 1')
-    pp.add_argument('-j', '--jobs', default=1, type=int, help='\t\tNumber of samples to process in parallel (UJC hashing, and per-sample SQANTI3-QC in simple mode). Note: each parallel QC job still uses --cpus alignment threads, so peak cores ~= jobs*cpus. Default: 1 (serial)')
+    pp.add_argument('-t', '--cpus', default=10, type=int, help='\t\tNumber of CPUs of the whole run, limited to those the process may use (e.g. its SLURM allocation). They are shared among the samples processed at the same time and the chunks of each sample. Default: 10')
+    pp.add_argument('-n', '--chunks', default='auto', type=auto_or_positive_int, help='\t\tNumber of chunks to split the SQANTI3-QC of each sample in. auto: as many as CPUs the sample gets, so that all the CPUs are used when there are fewer samples than CPUs. Default: auto')
+    pp.add_argument('-j', '--jobs', default='auto', type=auto_or_positive_int, help='\t\tMaximum number of samples processed at the same time (per-sample SQANTI3-QC and UJC hashing). auto: as many as CPUs, up to the number of samples. A new sample starts only while memory use stays below 85%%. Default: auto')
 
     # Check because this might not be needed
     parser.add_argument('--force_id_ignore', action="store_true", default=False, help="\t\t Allow the usage of transcript IDs non related with PacBio's nomenclature (PB.X.Y)")

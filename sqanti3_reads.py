@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+import argparse
 import subprocess, os, sys, fnmatch
 import pandas as pd
 import hashlib
@@ -10,6 +11,7 @@ from src.reads_argparse import reads_argparser
 from src.module_logging import reads_logger, update_logger
 from src.commands import minimap2_index_command, split_minimap2_args
 from src.helpers import has_reference_sequences
+from src.parallel import available_cpu_count, chunk_cpu_plan, read_shared_inputs, run_workers
 import logging
 
 __author__  = "carolina.monzo@csic.es"
@@ -97,11 +99,83 @@ def fill_design_table(args):
         
     return(df)
 
-def _run_qc_cmd(cmd):
-    # cmd is an argv list (built in get_method_runSQANTI3). Run WITHOUT a shell so
-    # sample paths containing spaces/quotes/other shell metacharacters are passed as
-    # literal arguments and cannot break the command or inject anything.
-    subprocess.check_call(cmd)
+def sample_cpu_plan(cpus: int, n_samples: int, jobs: int | str, chunks: int | str,
+                    available_cpus: int) -> tuple[int, int, int]:
+    """Share the CPUs of the run among the samples whose SQANTI3-QC runs at the same time.
+
+    -t is the CPU budget of the whole run, limited to the CPUs this process may use. As many
+    samples as CPUs run at once (at most --jobs), each with an equal share of the budget, and
+    with --chunks auto each sample is split in as many chunks as CPUs it gets, so that the
+    budget is used even when there are fewer samples than CPUs.
+
+    :param cpus: CPU budget of the run (-t)
+    :param n_samples: number of samples to run SQANTI3-QC on
+    :param jobs: maximum number of samples at once (-j), or 'auto'
+    :param chunks: chunks of each sample (-n), or 'auto'
+    :param available_cpus: CPUs this process may use
+    :return: (samples that run at once, CPUs of each sample, chunks of each sample)
+    """
+    n_targets = n_samples if jobs == 'auto' else min(n_samples, jobs)
+    max_workers, sample_cpus = chunk_cpu_plan(cpus, n_targets, available_cpus)
+    sample_chunks = sample_cpus if chunks == 'auto' else chunks
+
+    return max_workers, sample_cpus, sample_chunks
+
+def thread_jobs(args) -> int:
+    """Number of threads for the per-sample steps after SQANTI3-QC (UJC hashing and tables):
+    -j, or with -j auto the CPUs of the run.
+
+    :param args: SQANTI-reads arguments
+    :return: number of samples handled at the same time
+    """
+    result = args.jobs
+    if result == 'auto':
+        result = max(1, min(args.cpus, available_cpu_count()))
+
+    return result
+
+def _run_qc_in_process(cmd, genome_dict, reference):
+    """Run one SQANTI3-QC command inside this (forked) process, with the genome and the
+    reference annotation that SQANTI-reads read once for all the samples.
+
+    :param cmd: argv list of the SQANTI3-QC command (python sqanti3_qc.py ...)
+    :param genome_dict: genome read by read_shared_inputs, or None to read it here
+    :param reference: parsed reference annotation, or None to parse it here
+    """
+    from sqanti3_qc import run_qc
+    from src.qc_argparse import qc_argparse
+    # The log file inherited from SQANTI-reads is closed in this process only, so that
+    # update_logger can point the QC log at the folder of the sample
+    for handler in reads_logger.handlers:
+        if isinstance(handler, logging.FileHandler):
+            handler.close()
+    run_qc(qc_argparse().parse_args(cmd[2:]), genome_dict, reference)
+
+def _run_qc_samples(args, qc_cmds):
+    """Run the SQANTI3-QC commands of the samples, several at once within the CPU budget.
+
+    With the fork start method (Linux), the genome is read and the reference annotation parsed
+    once here, and every sample runs in a forked process that shares them, instead of each
+    sample reading its own copy. Otherwise each sample reads its own, as a separate run would.
+
+    :param args: SQANTI-reads arguments
+    :param qc_cmds: argv lists of the SQANTI3-QC commands, without -t and -n
+    :raises RuntimeError: if the SQANTI3-QC of any sample fails
+    """
+    max_workers, sample_cpus, sample_chunks = sample_cpu_plan(
+        args.cpus, len(qc_cmds), args.jobs, args.chunks, available_cpu_count())
+    reads_logger.info(f"Running SQANTI3-QC for {len(qc_cmds)} sample(s): up to {max_workers} at "
+                      f"the same time, with {sample_cpus} CPUs and {sample_chunks} chunks each")
+    for cmd in qc_cmds:
+        cmd += ["-t", str(sample_cpus), "-n", str(sample_chunks)]
+    # The reference annotation is parsed as SQANTI3-QC parses it for a sample: without gene names
+    # and IsoAnnotLite, which SQANTI-reads does not ask for
+    shared = argparse.Namespace(refFasta=args.refFasta, refGTF=args.refGTF, dir=args.OUTPUT,
+                                output="sqanti_reads", genename=False, isoAnnotLite=False)
+    genome_dict, reference = read_shared_inputs(shared)
+    run_workers([(cmd[cmd.index("-o") + 1], _run_qc_in_process, (cmd, genome_dict, reference))
+                 for cmd in qc_cmds],
+                max_workers, shared_inputs=genome_dict is not None)
 
 def _matches_file_acc(file_name: str, file_acc: str, extension: str) -> bool:
     """Tell whether a file name belongs to a file accession.
@@ -264,8 +338,8 @@ def get_method_runSQANTI3(args, df):
                 reads_logger.debug(f'[INFO] You inputted gtfs, we will run sqanti_reads in simple mode for sample {gtf_files}')
             
             # Update output directory to be args.OUTPUT instead of args.dir.
-            # Built as an argv list (not a shell string) so it can be run without a
-            # shell — see _run_qc_cmd.
+            # Built as an argv list (not a shell string), which SQANTI3-QC's own parser reads
+            # in the process of the sample, so paths with spaces or quotes stay literal.
             cmd_sqanti = [
                 "python", f"{sqantiqcPath}/sqanti3_qc.py",
                 "--isoforms", gtf_files,
@@ -273,11 +347,10 @@ def get_method_runSQANTI3(args, df):
                 "--refFasta", args.refFasta,
                 "--min_ref_len", str(args.min_ref_len),
                 "--aligner_choice", args.aligner_choice,
-                "-t", str(args.cpus),
                 "-d", f"{args.OUTPUT}/{file_acc}",
                 "-o", sampleID,
                 "-s", str(args.sites),
-                "-n", str(args.chunks),
+                "--report", "skip",
             ]
 
             qc_cmds.append(cmd_sqanti)
@@ -303,8 +376,8 @@ def get_method_runSQANTI3(args, df):
                 reads_logger.debug(f'[INFO] You inputted reads, we will run sqanti_reads in simple mode for sample {reads_files}')
 
             # Update output directory to be args.OUTPUT instead of args.dir.
-            # Built as an argv list (not a shell string) so it can be run without a
-            # shell — see _run_qc_cmd.
+            # Built as an argv list (not a shell string), which SQANTI3-QC's own parser reads
+            # in the process of the sample, so paths with spaces or quotes stay literal.
             cmd_sqanti = [
                 "python", f"{sqantiqcPath}/sqanti3_qc.py",
                 "--isoforms", reads_files,
@@ -313,11 +386,10 @@ def get_method_runSQANTI3(args, df):
                 "--min_ref_len", str(args.min_ref_len),
                 "--aligner_choice", args.aligner_choice,
                 "--strand_source", args.strand_source,
-                "-t", str(args.cpus),
                 "-d", f"{args.OUTPUT}/{file_acc}",
                 "-o", sampleID,
                 "-s", str(args.sites),
-                "-n", str(args.chunks),
+                "--report", "skip",
             ]
             # SQANTI3-QC tells aligned from unaligned BAM/SAM files; a fastq file is always mapped
             if aligned_files is None:
@@ -337,12 +409,11 @@ def get_method_runSQANTI3(args, df):
         reads_logger.error(f"ERROR: The file_acc you included in your design file ({file_acc}) does not correspond to .fastq(.gz), .fq(.gz), .bam, .sam, .gtf or directories with junctions and classification files in the {args.sqanti_dirs} or {args.input_dir} directory")
         sys.exit(-1)
 
-    # Run the per-sample SQANTI3-QC commands (simple mode), in parallel if --jobs>1.
+    # Run the per-sample SQANTI3-QC (simple mode), sharing the CPUs of the run among the samples
     if qc_cmds:
-        reads_logger.info(f"Running SQANTI3-QC for {len(qc_cmds)} sample(s) with jobs={getattr(args, 'jobs', 1)}")
         built_index = _share_minimap2_index(args, align_cmds)
         try:
-            _run_parallel(_run_qc_cmd, qc_cmds, getattr(args, 'jobs', 1))
+            _run_qc_samples(args, qc_cmds)
         finally:
             # The index built for this run is large (several GB for a mammalian genome)
             if built_index is not None:
@@ -473,7 +544,7 @@ def make_UJC_hash(args, df):
         os.remove(ujc_txt)
         os.remove(temp_txt)
 
-    _run_parallel(_one, [row for _, row in df.iterrows()], getattr(args, 'jobs', 1))
+    _run_parallel(_one, [row for _, row in df.iterrows()], thread_jobs(args))
 
 def main():
     global utilitiesPath
@@ -563,7 +634,7 @@ def main():
         pca_tables=args.PCATABLES,
         report=args.report,
         config=config,
-        jobs=args.jobs,
+        jobs=thread_jobs(args),
     )
 
 

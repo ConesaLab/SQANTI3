@@ -212,14 +212,14 @@ def run_reads_qc(tmp_path, monkeypatch, samples: list[str],
         minimap2_cmds.append(cmd)
         open(cmd[cmd.index("-d") + 1], "w").close()
 
-    def fake_run_parallel(func, items, jobs):
+    def fake_run_qc_samples(args, items):
         for cmd in items:
             qc_cmds.append(cmd)
             index_present.append("--minimap2_index" in cmd
                                  and os.path.isfile(cmd[cmd.index("--minimap2_index") + 1]))
 
     monkeypatch.setattr(sqanti3_reads.subprocess, "check_call", fake_minimap2)
-    monkeypatch.setattr(sqanti3_reads, "_run_parallel", fake_run_parallel)
+    monkeypatch.setattr(sqanti3_reads, "_run_qc_samples", fake_run_qc_samples)
     df = pd.DataFrame({"sampleID": [s.upper() for s in samples], "file_acc": samples})
     sqanti3_reads.get_method_runSQANTI3(reads_args(tmp_path, minimap2_index), df)
     result = (minimap2_cmds, qc_cmds, index_present)

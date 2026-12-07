@@ -141,8 +141,8 @@ class TestGetMethodRunSqanti3:
         captured = []
         monkeypatch.setattr(sqanti3_reads, "sqantiqcPath", str(tmp_path),
                             raising=False)
-        monkeypatch.setattr(sqanti3_reads, "_run_parallel",
-                            lambda func, items, jobs: captured.extend(items))
+        monkeypatch.setattr(sqanti3_reads, "_run_qc_samples",
+                            lambda args, items: captured.extend(items))
         sqanti3_reads.get_method_runSQANTI3(args, df)
         isoforms = [cmd[cmd.index("--isoforms") + 1] for cmd in captured]
         assert isoforms == [str(raw / "sample1.fastq"),
@@ -173,8 +173,8 @@ class TestGetMethodRunSqanti3:
                             lambda reads_file: not reads_file.endswith(".bam"))
         monkeypatch.setattr(sqanti3_reads, "sqantiqcPath", str(tmp_path),
                             raising=False)
-        monkeypatch.setattr(sqanti3_reads, "_run_parallel",
-                            lambda func, items, jobs: captured.extend(items))
+        monkeypatch.setattr(sqanti3_reads, "_run_qc_samples",
+                            lambda args, items: captured.extend(items))
         sqanti3_reads.get_method_runSQANTI3(args, df)
         isoforms = [cmd[cmd.index("--isoforms") + 1] for cmd in captured]
         assert isoforms == [str(raw / "sample1.bam"),
