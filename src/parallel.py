@@ -313,11 +313,11 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
             with open(chunk_file) as h:
                 chunk_sizes.append(sum(line.startswith('>') for line in h))
         chunk_of_isoform = {}
-        with open(renamed_isoforms) as h:
-            isoform_ids = (line[1:].rstrip('\n') for line in h if line.startswith('>'))
-            for i, size in enumerate(chunk_sizes):
-                for _ in range(size):
-                    chunk_of_isoform[next(isoform_ids)] = i
+        # The renamed file is a FASTQ when it keeps the base qualities
+        isoform_ids = (title for title, _ in read_fasta_fastq(renamed_isoforms))
+        for i, size in enumerate(chunk_sizes):
+            for _ in range(size):
+                chunk_of_isoform[next(isoform_ids)] = i
         # Every chunk gets the SAM header and the alignments of its isoforms
         split_sams = [open(get_corr_filenames(d, args.output)[1], 'w') for d, _ in split_outs]
         with open(all_sam) as h:

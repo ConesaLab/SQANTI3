@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import gzip
+import itertools
 
 
 from collections import defaultdict
@@ -71,33 +72,50 @@ def has_reference_sequences(alignment_file):
 
     return result
 
-def read_fasta_fastq(input_fasta):
+def read_fasta_fastq(input_fasta, with_quality=False):
     """
     Iterate over a FASTA or FASTQ file (autodetected, can be gzipped) without building SeqRecords,
-    which is much faster for large read files. FASTQ qualities are not returned.
+    which is much faster for large read files.
     A BAM/SAM file of unaligned reads gives the read name and sequence of each primary record.
 
-    :return: generator of (title, sequence); title is the full header line without '>' or '@'
+    :param with_quality: also give the base qualities, as a FASTQ quality string
+    :return: generator of (title, sequence), or of (title, sequence, quality) with with_quality;
+        title is the full header line without '>' or '@', and quality is None if the input has
+        none (FASTA, or QUAL '*' in a BAM/SAM record)
     """
     if input_fasta.endswith('.bam'):
         with pysam.AlignmentFile(input_fasta, check_sq=False) as alignment:
             for read in alignment:
                 if not (read.is_secondary or read.is_supplementary) and read.query_sequence:
-                    yield read.query_name, read.query_sequence
+                    if with_quality:
+                        qualities = read.query_qualities
+                        quality = None if qualities is None else pysam.qualities_to_qualitystring(qualities)
+                        yield read.query_name, read.query_sequence, quality
+                    else:
+                        yield read.query_name, read.query_sequence
     elif input_fasta.endswith('.sam'):
         # Read as text: pysam cannot iterate over a SAM file without @SQ lines
         with open(input_fasta) as h:
             for line in h:
-                fields = line.split('\t', 10)
+                fields = line.rstrip('\n').split('\t', 11)
                 if not line.startswith('@') and not int(fields[1]) & (256 | 2048) and fields[9] != '*':
-                    yield fields[0], fields[9]
+                    if with_quality:
+                        yield fields[0], fields[9], fields[10] if fields[10] != '*' else None
+                    else:
+                        yield fields[0], fields[9]
     else:
         open_function = gzip.open if input_fasta.endswith('.gz') else open
         is_fastq = is_fastq_file(input_fasta)
         with open_function(input_fasta, mode="rt") as h:
             if is_fastq:
-                for title, seq, _ in FastqGeneralIterator(h):
-                    yield title, seq
+                for title, seq, quality in FastqGeneralIterator(h):
+                    if with_quality:
+                        yield title, seq, quality
+                    else:
+                        yield title, seq
+            elif with_quality:
+                for title, seq in SimpleFastaParser(h):
+                    yield title, seq, None
             else:
                 yield from SimpleFastaParser(h)
 
@@ -115,7 +133,7 @@ def find_isoform_id_collisions(input_fasta):
         originals[clean_isoform_id(title)].append(title.split()[0])
     return {new_id: ids for new_id, ids in originals.items() if len(ids) > 1}
 
-def rename_isoform_seqids(input_fasta, out_dir):
+def rename_isoform_seqids(input_fasta, out_dir, keep_quality=False):
     """
     Rename input isoform fasta/fastq by extracting the first part of the sequence ID.
 
@@ -126,16 +144,35 @@ def rename_isoform_seqids(input_fasta, out_dir):
 
     :param input_fasta: Could be either fasta or fastq, autodetect. Can be gzipped, or a BAM/SAM of unaligned reads.
     :param out_dir: directory for the output, so nothing is written next to the input (it may be read-only)
-    :return: output fasta (<out_dir>/<input name>.renamed.fasta) with the cleaned up sequence IDs
+    :param keep_quality: if the input has base qualities (FASTQ, or a BAM/SAM with QUAL), write a FASTQ
+        that keeps them, so the aligner copies them to the alignments; otherwise write a FASTA
+    :return: output file (<out_dir>/<input name>.renamed.fasta or .renamed.fastq) with the cleaned up sequence IDs
+    :raises ValueError: if keep_quality and some records have qualities and others do not
     """
     in_name = os.path.basename(input_fasta)
     if in_name.endswith('.gz'):
         in_name = in_name[:-3]
-    out_file = os.path.join(out_dir, os.path.splitext(in_name)[0] + '.renamed.fasta')
+    out_prefix = os.path.join(out_dir, os.path.splitext(in_name)[0] + '.renamed')
 
-    with open(out_file, mode='wt') as f:
-        for title, seq in read_fasta_fastq(input_fasta):
-            f.write(f">{clean_isoform_id(title)}\n{seq}\n")
+    if keep_quality:
+        # The first record tells whether the input has qualities
+        records = read_fasta_fastq(input_fasta, with_quality=True)
+        first = next(records, None)
+        with_quality = first is not None and first[2] is not None
+        out_file = out_prefix + ('.fastq' if with_quality else '.fasta')
+        with open(out_file, mode='wt') as f:
+            for title, seq, quality in itertools.chain([first] if first is not None else [], records):
+                if with_quality and quality is None:
+                    raise ValueError(f"{input_fasta}: {title} has no base qualities, unlike the first record")
+                if with_quality:
+                    f.write(f"@{clean_isoform_id(title)}\n{seq}\n+\n{quality}\n")
+                else:
+                    f.write(f">{clean_isoform_id(title)}\n{seq}\n")
+    else:
+        out_file = out_prefix + '.fasta'
+        with open(out_file, mode='wt') as f:
+            for title, seq in read_fasta_fastq(input_fasta):
+                f.write(f">{clean_isoform_id(title)}\n{seq}\n")
     return out_file
 
 ### Input/Output functions ###
@@ -310,7 +347,8 @@ def align_isoforms(outdir, corrSAM, cpus, genome, isoforms, aligner_choice,
     and minimap2_index is a prebuilt genome index to align with (--minimap2_index).
     """
     qc_logger.info("Cleaning up isoform IDs...")
-    isoforms = rename_isoform_seqids(isoforms, outdir)
+    # minimap2 copies the base qualities of a FASTQ to the alignments; the other aligners get a FASTA
+    isoforms = rename_isoform_seqids(isoforms, outdir, keep_quality=aligner_choice == "minimap2")
     qc_logger.debug(f"Cleaned up isoform fasta file written to: {isoforms}")
 
     if os.path.exists(corrSAM):

@@ -116,6 +116,14 @@ def test_unaligned_reads_are_read_as_sequences(tmp_path, name):
                                                  ("readC", "TTTTTTTT")]
 
 
+@pytest.mark.parametrize("name", ["reads.bam", "reads.sam"])
+def test_unaligned_reads_give_their_qualities(tmp_path, name):
+    with_qual = UNALIGNED.replace("ACGTACGTAC\t*", "ACGTACGTAC\tABCDEFGHIJ")
+    isoforms = write_alignment(tmp_path / name, with_qual)
+    assert list(read_fasta_fastq(isoforms, with_quality=True))[:2] == [
+        ("readA", "ACGTACGTAC", "ABCDEFGHIJ"), ("readB", "GGGGCCCCAAAATTTT", None)]
+
+
 def test_unaligned_reads_split_like_fastq(tmp_path):
     isoforms = write_alignment(tmp_path / "reads.bam", UNALIGNED)
     fastq = write_sam(tmp_path / "reads.fastq", "".join(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n"
