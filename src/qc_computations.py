@@ -1,8 +1,8 @@
+import os
 from collections import defaultdict
-from Bio  import SeqIO
 
 from src.utilities.rt_switching import rts
-from src.parsers import expression_parser, parse_counts, read_counts_design
+from src.parsers import expression_parser, parse_counts, read_counts_design, read_genome
 from src.utilities.short_reads import kallisto
 from src.utils import pstdev, is_expressed
 from src.module_logging import qc_logger
@@ -12,7 +12,7 @@ def process_rts(isoforms_info, outputJuncPath, genome, genome_dict=None,extensio
     RTS_info: dict of (pbid) -> list of RT junction. if RTS_info[pbid] == [], means all junctions are non-RT.
     """
     if genome_dict is None:
-        genome_dict = dict((r.name, r) for r in SeqIO.parse(open(genome), 'fasta'))
+        genome_dict = read_genome(genome, os.path.dirname(outputJuncPath) or '.')
 
     RTS_info = rts([outputJuncPath+extension, genome, "-a"], genome_dict)
     for pbid in isoforms_info:

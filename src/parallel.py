@@ -9,12 +9,11 @@ import psutil
 
 from multiprocessing import Process, get_start_method
 from multiprocessing.connection import wait
-from Bio import SeqIO
 
 
 from src.qc_computations import classify_fsm, full_length_quantification, process_rts, isoform_expression_info #type: ignore
 from src.qc_pipeline import run
-from src.parsers import reference_parser
+from src.parsers import read_genome, reference_parser
 from src.helpers import (
     align_isoforms, use_aligned_isoforms, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, rename_novel_genes, 
     get_supplementary_name, get_unmapped_name, get_corr_bam_name, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
@@ -93,7 +92,7 @@ def split_aligned_input(args, split_root_dir: str, genome_dict: dict | None = No
     :raises ValueError: if the input has no alignment records
     """
     if genome_dict is None:
-        genome_lengths = {record.name: len(record) for record in SeqIO.parse(args.refFasta, 'fasta')}
+        genome_lengths = {name: len(record) for name, record in read_genome(args.refFasta, args.dir).items()}
     else:
         genome_lengths = {name: len(record) for name, record in genome_dict.items()}
     # The whole SAM is removed with split_root_dir
@@ -279,8 +278,7 @@ def read_shared_inputs(args):
     """
     genome_dict, reference = None, None
     if get_start_method() == 'fork':
-        qc_logger.info(f"Reading genome fasta {args.refFasta}")
-        genome_dict = dict((r.name, r) for r in SeqIO.parse(open(args.refFasta), 'fasta'))
+        genome_dict = read_genome(args.refFasta, args.dir)
         # The genePred written by reference_parser is only needed while parsing
         with tempfile.TemporaryDirectory(dir=args.dir) as ref_dir:
             os.makedirs(os.path.join(ref_dir, 'logs'))

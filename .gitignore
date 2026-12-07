@@ -152,3 +152,6 @@ GEMINI.md
 .gitignore
 dev
 
+# Reference caches and genome indexes that SQANTI3 QC writes next to its inputs
+*.sqanti3_cache
+*.fai

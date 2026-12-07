@@ -7,6 +7,8 @@ from Bio import SeqIO
 main_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
 sys.path.insert(0, main_path)
 from src.parsers import extract_variables, isoforms_parser, parse_corrORF, parse_TD2, reference_parser, parse_counts
+from src.parsers import IndexedGenome, find_reference_cache, read_genome, reference_cache_paths
+import shutil, random
 from bx.intervals.intersection import IntervalTree
 
 class TestReferenceParser:
@@ -44,6 +46,10 @@ class TestReferenceParser:
         # Test if the genePred file is detected
         genePred_annot = os.path.join(main_path, reference_parser_input["outdir"],
                                        f"refAnnotation_{reference_parser_input['prefix']}.genePred")
+        # Without a reference cache, the genePred left in the output folder is used
+        for cache in reference_cache_paths(reference_parser_input["gtf"], reference_parser_input["outdir"]):
+            if os.path.exists(cache):
+                os.remove(cache)
         reference_parser(*list(reference_parser_input.values()), logger=tester_logger)
         # Capture the printed output    # Check if the specific print statement is in stdout
         assert f"{genePred_annot} already exists. Using it." in caplog.text
@@ -122,6 +128,96 @@ class TestReferenceParser:
         assert len(start_ends_by_gene) == 1388
         assert start_ends_by_gene["ENSG00000206195.11"]["begin"] == {15784958, 15784962, 15784976, 15784991, 15787699}
         assert start_ends_by_gene["ENSG00000206195.11"]["end"] == {15829984, 15827434, 15790573, 15791387, 15827708}
+
+
+class TestReferenceCache:
+    """The parsed reference is cached next to the GTF and reused by later runs."""
+
+    @pytest.fixture
+    def gtf_copy(self, tmp_path):
+        gtf_dir = tmp_path / "ref"
+        gtf_dir.mkdir()
+        gtf = gtf_dir / "test_reference.gtf"
+        shutil.copy(os.path.join(main_path, "test/test_data/reference/test_reference.gtf"), gtf)
+        out_dir = tmp_path / "out"
+        (out_dir / "logs").mkdir(parents=True)
+        return str(gtf), str(out_dir)
+
+    @staticmethod
+    def summary(reference):
+        refs_1exon, refs_exons, junctions_by_chr, junctions_by_gene, start_ends = reference
+        trees = [(chrom, [(r.id, r.txStart, r.exonStarts, r.exonEnds, r.gene) for r in tree.find(0, 10**9)])
+                 for refs in (refs_1exon, refs_exons) for chrom, tree in sorted(refs.items())]
+        junctions = {chrom: {key: value for key, value in content.items() if key != 'da_tree'}
+                     for chrom, content in junctions_by_chr.items()}
+        da_trees = {chrom: content['da_tree'].find(0, 10**9) for chrom, content in junctions_by_chr.items()}
+        return trees, junctions, da_trees, junctions_by_gene, start_ends
+
+    def test_second_parse_reads_the_cache(self, gtf_copy, caplog):
+        gtf, out_dir = gtf_copy
+        first = reference_parser(gtf, out_dir, "a", ["chr22"])
+        assert os.path.exists(gtf + ".sqanti3_cache")
+        caplog.set_level(logging.INFO)
+        second = reference_parser(gtf, out_dir, "b", ["chr22"])
+        assert "read from its cache" in caplog.text
+        assert self.summary(first) == self.summary(second)
+        # The genePred output is written from the cache too
+        with open(os.path.join(out_dir, "refAnnotation_a.genePred")) as a, \
+                open(os.path.join(out_dir, "refAnnotation_b.genePred")) as b:
+            assert a.read() == b.read()
+
+    def test_cache_not_used_for_a_changed_gtf_or_other_options(self, gtf_copy):
+        gtf, out_dir = gtf_copy
+        reference_parser(gtf, out_dir, "a", ["chr22"])
+        assert find_reference_cache(gtf, out_dir) is not None
+        assert find_reference_cache(gtf, out_dir, gene_name=True) is None
+        with open(gtf, "a") as handle:
+            handle.write("#\n")
+        assert find_reference_cache(gtf, out_dir) is None
+
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root can write anywhere")
+    def test_cache_goes_to_out_dir_when_the_gtf_folder_is_read_only(self, gtf_copy):
+        gtf, out_dir = gtf_copy
+        os.chmod(os.path.dirname(gtf), 0o555)
+        try:
+            reference_parser(gtf, out_dir, "a", ["chr22"])
+        finally:
+            os.chmod(os.path.dirname(gtf), 0o755)
+        assert not os.path.exists(gtf + ".sqanti3_cache")
+        assert find_reference_cache(gtf, out_dir) == os.path.join(out_dir, "test_reference.gtf.sqanti3_cache")
+
+
+class TestReadGenome:
+    """The indexed genome returns the same bases as the whole genome read with Bio.SeqIO."""
+
+    @pytest.fixture
+    def fasta_copy(self, tmp_path):
+        fasta = tmp_path / "genome.fasta"
+        shutil.copy(os.path.join(main_path, "test/test_data/genome/genome_test.fasta"), fasta)
+        return str(fasta), str(tmp_path)
+
+    def test_slices_match_seqio(self, fasta_copy):
+        fasta, out_dir = fasta_copy
+        genome = read_genome(fasta, out_dir)
+        assert isinstance(genome, IndexedGenome)
+        expected = {r.name: r for r in SeqIO.parse(fasta, "fasta")}
+        assert list(genome) == list(expected)
+        rng = random.Random(1)
+        for name, record in expected.items():
+            assert len(genome[name]) == len(record)
+            for _ in range(500):
+                start = rng.randint(-len(record) - 60, len(record) + 60)
+                stop = start + rng.randint(-5, 150)
+                assert str(genome[name].seq[start:stop]) == str(record.seq[start:stop])
+                assert str(genome[name][start:stop].reverse_complement().seq) == \
+                    str(record[start:stop].reverse_complement().seq)
+
+    def test_falls_back_to_memory_without_samtools(self, fasta_copy, monkeypatch):
+        fasta, out_dir = fasta_copy
+        monkeypatch.setattr("src.commands.SAMTOOLS_PROG", "no_such_samtools_binary")
+        genome = read_genome(fasta, out_dir)
+        assert isinstance(genome, dict)
+        assert set(genome) == {r.name for r in SeqIO.parse(fasta, "fasta")}
 
 
 class TestIsoformsParser:
