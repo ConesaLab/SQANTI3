@@ -17,7 +17,7 @@ from src.qc_pipeline import run
 from src.parsers import reference_parser
 from src.helpers import (
     align_isoforms, use_aligned_isoforms, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, rename_novel_genes, 
-    get_supplementary_name, get_unmapped_name, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
+    get_supplementary_name, get_unmapped_name, get_corr_bam_name, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
 from src.qc_output import (
     cleanup, generate_report, generate_tusco_report, write_classification_output, write_isoform_hits, write_junction_output, write_omitted_isoforms, write_collapsed_GFF_with_CDS)
 from src.module_logging import qc_logger
@@ -427,8 +427,8 @@ def concat_sams(in_files, out_file):
 def combine_alignment_outputs(args, split_dirs):
     """
     Combine the outputs of the alignment step of each chunk (only produced with FASTA/FASTQ or BAM/SAM input):
-    corrected SAM, indels table, supplementary alignments report and unmapped isoforms list.
-    Without this, they are lost when the split directories are removed.
+    corrected alignments (as a sorted, indexed BAM), indels table, supplementary alignments report and
+    unmapped isoforms list. Without this, they are lost when the split directories are removed.
     """
     _, corrSAM, _, _, _ = get_corr_filenames(args.dir, args.output)
     split_sams = [get_corr_filenames(d, args.output)[1] for d in split_dirs]
@@ -442,6 +442,7 @@ def combine_alignment_outputs(args, split_dirs):
         # Same naming as calc_indels_from_sam: <corrected SAM without extension>_indels.txt
         return os.path.splitext(sam)[0] + "_indels.txt"
     concat_tables([indels_name(sam) for sam in split_sams], indels_name(corrSAM))
+    sort_and_index_alignment(corrSAM, get_corr_bam_name(args.dir, args.output), args.cpus)
 
     # Same warnings as a run without chunks, now with the final paths (the chunks only log a debug line)
     supplementary_file = get_supplementary_name(args.dir, args.output)
@@ -458,7 +459,7 @@ def combine_alignment_outputs(args, split_dirs):
 def combine_split_runs(args, split_dirs, genome_dict=None):
     """
     Combine .faa, .fasta, .gtf, .classification.txt, .junctions.txt and, with FASTA/FASTQ or BAM/SAM input,
-    the alignment outputs (.sam, indels, supplementary alignments, unmapped isoforms).
+    the alignment outputs (.bam, indels, supplementary alignments, unmapped isoforms).
     Then write out the PDF report
     """
     corrGTF, _, corrFASTA, corrORF , corrCDS_GTF_GFF = get_corr_filenames(args.dir, args.output)

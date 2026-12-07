@@ -148,6 +148,31 @@ def get_corr_filenames(outdir, prefix):
     corrCDS_GTF_GFF = corrPathPrefix + "_corrected.cds.gff3"
     return corrGTF, corrSAM, corrFASTA, corrORF, corrCDS_GTF_GFF
 
+def get_corr_bam_name(outdir, prefix):
+    corrPathPrefix = os.path.abspath(os.path.join(outdir, prefix))
+    return corrPathPrefix + "_corrected.bam"
+
+def sort_and_index_alignment(corrSAM, corrBAM, cpus):
+    """
+    Write the alignments of the isoforms as a BAM sorted by position and indexed, which IGV and
+    IsoQuant read as it is, and remove the SAM: the SAM is only used while SQANTI3 runs.
+    A CSI index is written instead of a BAI index if a genome sequence is too long for BAI (2^29 bp).
+
+    :param corrSAM: corrected SAM file, removed once the BAM is written
+    :param corrBAM: sorted BAM file to write, indexed as <corrBAM>.bai or <corrBAM>.csi
+    :param cpus: threads for samtools
+    """
+    logFile = f"{os.path.dirname(corrBAM)}/logs/samtools_sort.log"
+    cmd = f"{SAMTOOLS_PROG} sort -@ {cpus} -o {corrBAM} {corrSAM}"
+    run_command(cmd, qc_logger, logFile, description="sorting the alignments as BAM")
+    with pysam.AlignmentFile(corrBAM, check_sq=False) as bam:
+        index_option = "-c " if any(length >= 2**29 for length in bam.lengths) else ""
+    logFile = f"{os.path.dirname(corrBAM)}/logs/samtools_index.log"
+    cmd = f"{SAMTOOLS_PROG} index {index_option}-@ {cpus} {corrBAM}"
+    run_command(cmd, qc_logger, logFile, description="indexing the BAM of the alignments")
+    os.remove(corrSAM)
+    qc_logger.info(f"Alignments of the isoforms written to {corrBAM}")
+
 def get_supplementary_name(outdir, prefix):
     corrPathPrefix = os.path.abspath(os.path.join(outdir, prefix))
     return corrPathPrefix + "_supplementary_alignments.txt"
