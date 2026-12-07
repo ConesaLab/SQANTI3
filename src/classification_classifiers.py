@@ -11,12 +11,40 @@ from src.module_logging import qc_logger
 from src.qc_classes import myQueryTranscripts
 from src.classification_utils import (
     calc_exon_overlap, calc_splicesite_agreement, categorize_full_matches, get_diff_tss_tts,
-    calc_overlap, categorize_incomplete_matches, get_gene_diff_tss_tts
+    calc_overlap, categorize_incomplete_matches, get_gene_diff_tss_tts, merged_exon_ranges,
+    splice_site_set
 )
 
 # Best hit of each reference gene; defined once, building the class for
 # every query was a noticeable share of the classification time
 geneHitTuple = namedtuple('geneHitTuple', ['score', 'rStart', 'rEnd', 'rGene', 'rStrand', 'iso_hit'])
+
+
+class _PairMetrics(object):
+    """
+    Exon overlap and splice-site agreement of a query with one reference, each worked out
+    the first time it is read and kept for later reads.
+    """
+    __slots__ = ('query_ranges', 'query_sites', 'ref', '_exon_overlap', '_splicesite_hit')
+
+    def __init__(self, query_ranges, query_sites, ref):
+        self.query_ranges = query_ranges
+        self.query_sites = query_sites
+        self.ref = ref
+        self._exon_overlap = None
+        self._splicesite_hit = None
+
+    @property
+    def exon_overlap(self):
+        if self._exon_overlap is None:
+            self._exon_overlap = calc_exon_overlap(None, self.ref.exons, self.query_ranges)
+        return self._exon_overlap
+
+    @property
+    def splicesite_hit(self):
+        if self._splicesite_hit is None:
+            self._splicesite_hit = calc_splicesite_agreement(None, self.ref.exons, self.query_sites)
+        return self._splicesite_hit
 
 def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons_by_chr, 
                                 start_ends_by_gene, trec, genome_dict, nPolyA):
@@ -73,27 +101,31 @@ def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons
 
         if len(hits_by_gene) == 0: return isoform_hit
 
+        # The object built above is not changed before this point, so it is the template
+        # of the object of each gene (its subcategory is the default "no_subcategory")
+        gene_hit_template = isoform_hit
+        # Worked out once for the query instead of once per reference
+        query_ranges = merged_exon_ranges(trec.exons)
+        query_sites = splice_site_set(trec.exons)
+
         for ref_gene, references in hits_by_gene.items(): # Iterate over the matching genes
 
-            # Regenerate the isoform hit object for each gene
-            isoform_hit = myQueryTranscripts(isoform = trec.id, chrom = trec.chrom, 
-                                            start = trec.txStart, end = trec.txEnd,
-                                            strand = trec.strand, length = trec.length, 
-                                            exons = trec.exonCount, subcategory= "no_subcategory",
-                                            perc_A_downstream_TTS = percA,
-                                            seq_A_downstream_TTS = seq_downTTS)
+            # Regenerate the isoform hit object for each gene, as a copy of the one built
+            # (and type-checked) above for this query
+            isoform_hit = gene_hit_template.fresh_copy()
 
             for ref in references: # Iterate over the matching transcripts for that gene
-                exon_overlap = calc_exon_overlap(trec.exons, ref.exons)
-                splicesite_hit = calc_splicesite_agreement(trec.exons, ref.exons)   
+                # The exon overlap and splice-site agreement are only worked out when a
+                # branch below reads them, which most references never do
+                pair = _PairMetrics(query_ranges, query_sites, ref)
                 
                 if trec.strand != ref.strand:
                     # opposite strand, just record it in AS_genes
                     isoform_hit.update({"structural_category": "antisense",
                                         "genes": [ref.gene],
                                         "transcripts": ["novel"],
-                                        "q_splicesite_hit": splicesite_hit,
-                                        "q_exon_overlap": exon_overlap,
+                                        "q_splicesite_hit": pair.splicesite_hit,
+                                        "q_exon_overlap": pair.exon_overlap,
                                         "ref_start": ref.txStart,
                                         "ref_end": ref.txEnd,
                                         "ref_strand":ref.strand,
@@ -105,7 +137,7 @@ def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons
                 
                 if ref.exonCount == 1: # mono-exonic reference, handle specially here
                     # TODO: Add a better_than method for the myQueryTranscripts class
-                    if exon_overlap > 0 and cat_ranking[isoform_hit.structural_category] < cat_ranking["geneOverlap"]: #CHECK wouldn't it be better with just a number?
+                    if pair.exon_overlap > 0 and cat_ranking[isoform_hit.structural_category] < cat_ranking["geneOverlap"]: #CHECK wouldn't it be better with just a number?
                         isoform_hit.update({"structural_category": "geneOverlap",
                                             "subcategory": "mono-exon",
                                             "genes": [ref.gene],
@@ -114,15 +146,17 @@ def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons
                                             "ref_start": ref.txStart,
                                             "ref_end": ref.txEnd,
                                             "ref_strand":ref.strand,
-                                            "q_splicesite_hit": splicesite_hit,
-                                            "q_exon_overlap": exon_overlap})
+                                            "q_splicesite_hit": pair.splicesite_hit,
+                                            "q_exon_overlap": pair.exon_overlap})
 
                 else: # multi-exonic reference
                     match_type = compare_junctions(trec, ref, internal_fuzzy_max_dist=0, max_5_diff=999999, max_3_diff=999999)
                     if match_type not in ('exact', 'subset', 'partial', 'concordant', 'super', 'nomatch'):
                         qc_logger.error(f"Unknown match category {match_type} for isoform {trec.id} against reference {ref.id}!")
                         sys.exit(1)
-                    diff_tss, diff_tts, diff_tss_genomic, diff_tts_genomic = get_diff_tss_tts(trec, ref)
+                    # The TSS/TTS differences are only used by the full and incomplete matches
+                    if match_type in ("exact", "subset"):
+                        diff_tss, diff_tts, diff_tss_genomic, diff_tts_genomic = get_diff_tss_tts(trec, ref)
 
                     # #############################
                     # SQANTI's full-splice_match
@@ -156,8 +190,8 @@ def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons
                                                 "diff_to_TTS": diff_tts,
                                                 "diff_to_TSS_genomic": diff_tss_genomic,
                                                 "diff_to_TTS_genomic": diff_tts_genomic,
-                                                "q_splicesite_hit": splicesite_hit,
-                                                "q_exon_overlap": exon_overlap})
+                                                "q_splicesite_hit": pair.splicesite_hit,
+                                                "q_exon_overlap": pair.exon_overlap})
 
                     # #######################################################
                     # SQANTI's incomplete-splice_match
@@ -187,8 +221,8 @@ def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons
                                                 "diff_to_TTS": diff_tts,
                                                 "diff_to_TSS_genomic": diff_tss_genomic,
                                                 "diff_to_TTS_genomic": diff_tts_genomic,
-                                                "q_splicesite_hit": splicesite_hit,
-                                                "q_exon_overlap": exon_overlap})
+                                                "q_splicesite_hit": pair.splicesite_hit,
+                                                "q_exon_overlap": pair.exon_overlap})
                             
                     # #######################################################
                     # Some kind of junction match that isn't ISM/FSM
@@ -198,9 +232,9 @@ def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons
                         q_exon_d = abs(trec.exonCount - ref.exonCount)
                     
                         if cat_ranking[isoform_hit.structural_category] < cat_ranking["anyKnownJunction"] or \
-                                (isoform_hit.structural_category=='anyKnownJunction' and splicesite_hit > isoform_hit.q_splicesite_hit) or \
-                                (isoform_hit.structural_category=='anyKnownJunction' and splicesite_hit == isoform_hit.q_splicesite_hit and exon_overlap > isoform_hit.q_exon_overlap) or \
-                                (isoform_hit.structural_category=='anyKnownJunction' and splicesite_hit == isoform_hit.q_splicesite_hit and q_exon_d < abs(trec.exonCount-isoform_hit.ref_exons)):
+                                (isoform_hit.structural_category=='anyKnownJunction' and pair.splicesite_hit > isoform_hit.q_splicesite_hit) or \
+                                (isoform_hit.structural_category=='anyKnownJunction' and pair.splicesite_hit == isoform_hit.q_splicesite_hit and pair.exon_overlap > isoform_hit.q_exon_overlap) or \
+                                (isoform_hit.structural_category=='anyKnownJunction' and pair.splicesite_hit == isoform_hit.q_splicesite_hit and q_exon_d < abs(trec.exonCount-isoform_hit.ref_exons)):
 
                             isoform_hit.update({"structural_category": "anyKnownJunction",
                                                 "subcategory": "no_subcategory",
@@ -210,14 +244,14 @@ def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons
                                                 "ref_start": ref.txStart,
                                                 "ref_end": ref.txEnd,
                                                 "ref_strand":ref.strand,
-                                                "q_splicesite_hit": splicesite_hit,
-                                                "q_exon_overlap": exon_overlap})
+                                                "q_splicesite_hit": pair.splicesite_hit,
+                                                "q_exon_overlap": pair.exon_overlap})
 
                     else: # must be nomatch
                         assert match_type == 'nomatch'
                         # at this point, no junction overlap, but may be a single splice site (donor or acceptor) match?
                         # also possibly just exonic (no splice site) overlap
-                        if cat_ranking[isoform_hit.structural_category] < cat_ranking["anyKnownSpliceSite"] and splicesite_hit > 0:
+                        if cat_ranking[isoform_hit.structural_category] < cat_ranking["anyKnownSpliceSite"] and pair.splicesite_hit > 0:
                             isoform_hit.update({"structural_category": "anyKnownSpliceSite",
                                                 "subcategory": "no_subcategory",
                                                 "genes": [ref.gene],
@@ -226,11 +260,11 @@ def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons
                                                 "ref_start": ref.txStart,
                                                 "ref_end": ref.txEnd,
                                                 "ref_strand":ref.strand,
-                                                "q_splicesite_hit": splicesite_hit,
-                                                "q_exon_overlap": exon_overlap})
+                                                "q_splicesite_hit": pair.splicesite_hit,
+                                                "q_exon_overlap": pair.exon_overlap})
 
                         if isoform_hit.structural_category == "": # still not hit yet, check exonic overlap
-                            if cat_ranking[isoform_hit.structural_category] < cat_ranking["geneOverlap"] and exon_overlap > 0:
+                            if cat_ranking[isoform_hit.structural_category] < cat_ranking["geneOverlap"] and pair.exon_overlap > 0:
                                 isoform_hit.update({"structural_category": "geneOverlap",
                                                     "subcategory": "no_subcategory",
                                                     "genes": [ref.gene],
@@ -239,8 +273,8 @@ def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons
                                                     "ref_start": ref.txStart,
                                                     "ref_end": ref.txEnd,
                                                     "ref_strand":ref.strand,
-                                                    "q_splicesite_hit": splicesite_hit,
-                                                    "q_exon_overlap": exon_overlap})
+                                                    "q_splicesite_hit": pair.splicesite_hit,
+                                                    "q_exon_overlap": pair.exon_overlap})
 
             best_by_gene[ref_gene] = isoform_hit
         # now we have the best transcript hit for each gene, we need to select the best one

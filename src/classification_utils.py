@@ -7,21 +7,42 @@ def calc_overlap(s1, e1, s2, e2):
         s1, e1, s2, e2 = s2, e2, s1, e1
     return max(0, min(e1,e2)-max(s1,s2) + 1) # Wouldn't this need a +1?
 
-def calc_splicesite_agreement(query_exons, ref_exons):
-    """Determines the number of splice sites that agree between query and reference"""
-    q_sites = set(site for exon in query_exons for site in (exon.start, exon.end))
+def splice_site_set(query_exons):
+    """Set of the exon starts and ends of a query, for calc_splicesite_agreement"""
+    return set(site for exon in query_exons for site in (exon.start, exon.end))
+
+def calc_splicesite_agreement(query_exons, ref_exons, q_sites=None):
+    """
+    Determines the number of splice sites that agree between query and reference.
+    q_sites, the splice_site_set of the query, can be given instead of query_exons when the
+    same query is compared with many references.
+    """
+    if q_sites is None:
+        q_sites = splice_site_set(query_exons)
     return sum(1 for exon in ref_exons for site in (exon.start, exon.end) if site in q_sites)
 
-def calc_exon_overlap(query_exons, ref_exons):
-    """Determines the number of bases that overlap between query and reference"""
-    # Interval arithmetic instead of base-by-base sets: the query exons are
-    # merged so a base shared by two of them still counts once
+def merged_exon_ranges(query_exons):
+    """
+    Query exons sorted and merged into disjoint [start, end] ranges, for calc_exon_overlap.
+    Interval arithmetic instead of base-by-base sets: the query exons are merged so a base
+    shared by two of them still counts once.
+    """
     query_ranges = []
     for start, end in sorted((e.start, e.end) for e in query_exons):
         if query_ranges and start <= query_ranges[-1][1]:
             query_ranges[-1][1] = max(query_ranges[-1][1], end)
         else:
             query_ranges.append([start, end])
+    return query_ranges
+
+def calc_exon_overlap(query_exons, ref_exons, query_ranges=None):
+    """
+    Determines the number of bases that overlap between query and reference.
+    query_ranges, the merged_exon_ranges of the query, can be given instead of query_exons
+    when the same query is compared with many references.
+    """
+    if query_ranges is None:
+        query_ranges = merged_exon_ranges(query_exons)
     # One sweep over both lists sorted by start instead of every pair: the
     # merged ranges are disjoint, so a range that ends before a reference
     # exon starts cannot overlap any later reference exon either

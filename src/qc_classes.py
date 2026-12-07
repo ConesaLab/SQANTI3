@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+import copy
 import os
 from bx.intervals import Interval, IntervalTree
 from collections import defaultdict
@@ -359,6 +360,24 @@ class myQueryTranscripts:
             except:
                 return None
         return None
+
+    def fresh_copy(self):
+        """
+        Copy of this object with its own lists, sets and dicts. It skips the per-field type
+        checks of the constructor, which already ran for this object: building one object per
+        reference gene compared with each query made them a large share of the
+        classification time.
+        """
+        new = copy.copy(self)
+        new.associated_gene = list(self.associated_gene)
+        new.associated_transcript = list(self.associated_transcript)
+        new.FL_dict = dict(self.FL_dict)
+        new.prevalence_dict = dict(self.prevalence_dict)
+        new.AS_genes = set(self.AS_genes)
+        for name in ('genes', 'transcripts'):
+            value = getattr(self, name)
+            setattr(new, name, list(value) if value is not None else None)
+        return new
 
     def update(self, attrs: dict):
         for key, val in attrs.items():
