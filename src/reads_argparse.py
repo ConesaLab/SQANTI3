@@ -14,7 +14,7 @@ def reads_argparser():
     pr.add_argument('-de', '--design', type=str, dest="inDESIGN" ,required=True, help='Path to design file, must have sampleID and file_acc column.')
     
     pio = parser.add_argument_group("Input/Output options")
-    pio.add_argument('-i', '--raw_data_dir', type=str, dest='input_dir', default = './', help = '\t\tPath to directory where fastq/GTF files are stored (for running SQANTI3 from scratch). Default: Directory where the script was run.')
+    pio.add_argument('-i', '--raw_data_dir', type=str, dest='input_dir', default = './', help = '\t\tPath to directory where fastq/BAM/SAM/GTF files are stored (for running SQANTI3 from scratch). Default: Directory where the script was run.')
     pio.add_argument('-p','--prefix', type=str, dest="PREFIX", required=False, help='SQANTI-reads output filename prefix. Default: sqantiReads')
     pio.add_argument('-d', '--sqanti_dirs', type=str, dest='sqanti_dirs', help='\t\tDirectory containing existing SQANTI3 output folders. Use this to skip re-running QC and proceed directly to aggregation.', default = None, required=False)
     pio.add_argument('-o','--output', type=str, dest="OUTPUT", help='\t\tDirectory for output sqanti_reads files (plots, tables, design file). Default: Directory where the script was run.', default = "./", required=False)
@@ -32,6 +32,7 @@ def reads_argparser():
    
     pa = parser.add_argument_group("Analysis options")
     pa.add_argument('--aligner_choice', type=str, choices=['minimap2', "uLTRA"], default='minimap2', help="\t\tDefault: minimap2")
+    pa.add_argument("--strand_source", choices=['tag', 'flag'], default='tag', help="\t\tStrand given to each aligned read in SQANTI3-QC: 'tag' uses the transcript strand tag (ts from minimap2, XS from other aligners) and the SAM flag when there is no tag; 'flag' always uses the SAM flag. Default: tag")
     pa.add_argument('-s','--sites', type=str, default="ATAC,GCAG,GTAG", help='\t\tSet of splice sites to be considered as canonical (comma-separated list of splice sites). Default: GTAG,GCAG,ATAC.', required=False)
     pa.add_argument('--skip_hash', dest="SKIPHASH", action='store_true', help='Skip UJC hashing and read the already-hashed reads_classification straight from --sqanti_dirs. Use when the classification files already carry a jxnHash column (avoids re-hashing).')
 

@@ -156,12 +156,21 @@ def contains_gene_name(filepath):
 def qc_args_validation(args):
     # Required arguments
     valid_file(args.isoforms,qc_logger)
+    # Sequences already aligned to the genome (BAM/SAM) are used as they are, instead of aligning them
+    args.aligned = args.isoforms.endswith(('.bam', '.sam'))
     if args.isoforms.endswith('.gtf') or args.isoforms.endswith('.gff'):
+        args.fasta = False
+    elif args.aligned:
+        if args.fasta:
+            qc_logger.warning("--fasta is ignored: the input isoforms are already aligned (BAM/SAM).")
+        if args.aligner_choice != 'minimap2':
+            qc_logger.warning(f"--aligner_choice {args.aligner_choice} is ignored: the input isoforms "
+                              f"are already aligned (BAM/SAM).")
         args.fasta = False
     elif valid_fasta(args.isoforms,qc_logger,allow_gz=True):
         args.fasta = True
     else:
-        qc_logger.error("Input isoforms must be in GTF, FASTA, or FASTQ format. Abort!")
+        qc_logger.error("Input isoforms must be in GTF, FASTA, FASTQ, BAM or SAM format. Abort!")
         sys.exit(1)
     if args.fasta:
         valid_unique_ids(args.isoforms, qc_logger)
@@ -239,7 +248,7 @@ def qc_args_validation(args):
         if args.orf_input is None:
             qc_logger.warning("Currently if --is_fusion is used, no ORFs will be predicted. Supply --orf_input if you want ORF to run!")
             args.skipORF = True
-        if args.fasta:
+        if args.fasta or args.aligned:
             qc_logger.error("If --is_fusion is on, must supply GTF as input")
             sys.exit(1)
     # Expression checks TODO: Improve this checks

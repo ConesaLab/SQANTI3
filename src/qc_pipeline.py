@@ -55,7 +55,7 @@ def run(args, genome_dict=None, reference=None):
     sequence_correction(args.dir, args.output, args.cpus, args.chunks, args.fasta,
                         genome_dict, badstrandGTF, args.refFasta, args.isoforms, args.aligner_choice,
                         gmap_index=args.gmap_index, annotation=args.refGTF,
-                        strand_source=args.strand_source)
+                        strand_source=args.strand_source, aligned=args.aligned)
     
     cdsDict = predictORF(args.dir, args.include_ORF, args.orf_input, 
                          corrFASTA, corrORF,args.psauron_threshold, args.cpus)

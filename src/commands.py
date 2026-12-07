@@ -40,6 +40,7 @@ def _get_gtftogenepred_binary():
 
 GTF2GENEPRED_PROG = _get_gtftogenepred_binary()
 GFFREAD_PROG = "gffread"
+SAMTOOLS_PROG = "samtools"
 
 # Rscript QC
 RSCRIPTPATH = shutil.which('Rscript')

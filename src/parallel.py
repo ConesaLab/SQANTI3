@@ -4,6 +4,7 @@ import os,copy
 import re
 import tempfile
 import time
+import zlib
 import psutil
 
 from multiprocessing import Process, get_start_method
@@ -15,7 +16,7 @@ from src.qc_computations import classify_fsm, full_length_quantification, proces
 from src.qc_pipeline import run
 from src.parsers import reference_parser
 from src.helpers import (
-    align_isoforms, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, rename_novel_genes, 
+    align_isoforms, use_aligned_isoforms, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, rename_novel_genes, 
     get_supplementary_name, get_unmapped_name, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
 from src.qc_output import (
     cleanup, generate_report, generate_tusco_report, write_classification_output, write_isoform_hits, write_junction_output, write_omitted_isoforms, write_collapsed_GFF_with_CDS)
@@ -68,6 +69,55 @@ def split_fasta_input(isoforms, split_root_dir, chunks):
     if not split_outs:
         qc_logger.error(f"Input file '{isoforms}' contains no sequences.")
         raise ValueError(f"Input file '{isoforms}' contains no sequences.")
+    return split_outs
+
+def split_aligned_input(args, split_root_dir: str, genome_dict: dict | None = None) -> list[tuple[str, str]]:
+    """
+    Split an aligned BAM/SAM input into at most args.chunks SAM files, one per directory in
+    split_root_dir. The input is written as one SAM and checked against the genome once. Each chunk
+    gets the header and all the records of its isoforms as its own corrected SAM, so the chunk uses
+    it instead of aligning. An isoform goes to the chunk given by a hash of its name: its records
+    (primary, secondary, supplementary) need not be adjacent, as in a BAM sorted by position, and no
+    table of all the names is kept in memory. Chunks that get no records are not run.
+
+    :param args: QC arguments (isoforms, output, chunks, cpus, refFasta, strand_source)
+    :param split_root_dir: directory for the chunks
+    :param genome_dict: genome read by read_shared_inputs, or None to read the lengths from refFasta
+    :return: list of (chunk directory, chunk SAM file)
+    :raises ValueError: if the input has no alignment records
+    """
+    if genome_dict is None:
+        genome_lengths = {record.name: len(record) for record in SeqIO.parse(args.refFasta, 'fasta')}
+    else:
+        genome_lengths = {name: len(record) for name, record in genome_dict.items()}
+    # The whole SAM is removed with split_root_dir
+    _, all_sam, _, _, _ = get_corr_filenames(split_root_dir, args.output)
+    use_aligned_isoforms(all_sam, args.cpus, args.isoforms, genome_lengths, args.strand_source)
+
+    chunk_outs = []
+    for i in range(args.chunks):
+        chunk_dir = os.path.abspath(os.path.join(split_root_dir, str(i)))
+        os.makedirs(chunk_dir, exist_ok=True)
+        chunk_outs.append((chunk_dir, get_corr_filenames(chunk_dir, args.output)[1]))
+    n_records = [0] * args.chunks
+    split_sams = [open(chunk_sam, 'w') for _, chunk_sam in chunk_outs]
+    with open(all_sam) as h:
+        for line in h:
+            if line.startswith('@'):
+                for f in split_sams:
+                    f.write(line)
+            else:
+                i = zlib.crc32(line.split('\t', 1)[0].encode()) % args.chunks
+                split_sams[i].write(line)
+                n_records[i] += 1
+    for f in split_sams:
+        f.close()
+
+    split_outs = [out for out, n in zip(chunk_outs, n_records) if n > 0]
+    if not split_outs:
+        qc_logger.error(f"Input file '{args.isoforms}' contains no alignments.")
+        raise ValueError(f"Input file '{args.isoforms}' contains no alignments.")
+
     return split_outs
 
 # Root, limit, usage and file-cache names of each cgroup memory layout
@@ -184,7 +234,7 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
     else:
         os.makedirs(SPLIT_ROOT_DIR)
 
-    if not args.fasta:
+    if not (args.fasta or args.aligned):
         file_size = os.path.getsize(args.isoforms)
         target_chunk_bytes = max(1, file_size // args.chunks + (1 if file_size % args.chunks else 0))
 
@@ -240,7 +290,7 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
         if not has_primary_feature:
             qc_logger.warning(f"No primary features (e.g., transcript, mRNA) detected in '{args.isoforms}'. SQANTI3 might fail to process this file correctly.")
 
-    else:
+    elif args.fasta:
         split_outs = split_fasta_input(args.isoforms, SPLIT_ROOT_DIR, args.chunks)
         # Align all the sequences at once, as a run without chunks does: an aligner per chunk builds its
         # own genome index, and they all run at the same time. Each chunk gets the alignments of its
@@ -271,6 +321,9 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
                     split_sams[chunk_of_isoform[line.split('\t', 1)[0]]].write(line)
         for f in split_sams:
             f.close()
+
+    else:
+        split_outs = split_aligned_input(args, SPLIT_ROOT_DIR, genome_dict)
 
     pools = []
     
@@ -367,7 +420,7 @@ def concat_sams(in_files, out_file):
 
 def combine_alignment_outputs(args, split_dirs):
     """
-    Combine the outputs of the alignment step of each chunk (only produced with FASTA/FASTQ input):
+    Combine the outputs of the alignment step of each chunk (only produced with FASTA/FASTQ or BAM/SAM input):
     corrected SAM, indels table, supplementary alignments report and unmapped isoforms list.
     Without this, they are lost when the split directories are removed.
     """
@@ -398,7 +451,7 @@ def combine_alignment_outputs(args, split_dirs):
 
 def combine_split_runs(args, split_dirs, genome_dict=None):
     """
-    Combine .faa, .fasta, .gtf, .classification.txt, .junctions.txt and, with FASTA/FASTQ input,
+    Combine .faa, .fasta, .gtf, .classification.txt, .junctions.txt and, with FASTA/FASTQ or BAM/SAM input,
     the alignment outputs (.sam, indels, supplementary alignments, unmapped isoforms).
     Then write out the PDF report
     """
@@ -455,7 +508,7 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     f_gtf.close()
     f_junc_temp.close()
 
-    if args.fasta:
+    if args.fasta or args.aligned:
         combine_alignment_outputs(args, split_dirs)
 
     # Fix novel genes and classify FSM

@@ -233,42 +233,51 @@ def get_method_runSQANTI3(args, df):
             qc_cmds.append(cmd_sqanti)
             continue
 
-        # Check for .fastq files
+        # Check for reads already aligned to the genome (.bam or .sam), used instead of
+        # mapping a .fastq file of the same sample
+        aligned_files = _find_sample_file(args.input_dir, str(file_acc), ".[bs]am", design_accs)
         fastq_files = _find_sample_file(args.input_dir, str(file_acc), ".fastq", design_accs)
-        if fastq_files is not None:
+        if aligned_files is not None and fastq_files is not None:
+            reads_logger.info(f"Both {aligned_files} and {fastq_files} match file_acc {file_acc}: "
+                              f"using the aligned reads of {aligned_files}")
+        reads_files = aligned_files if aligned_files is not None else fastq_files
+        if reads_files is not None:
             if not args.refFasta or os.path.isfile(args.refFasta) is False:
-                reads_logger.error(f'[ERROR] You inputted fastq files to map but no reference genome FASTA')
+                reads_logger.error(f'[ERROR] You inputted reads (fastq, bam or sam) but no reference genome FASTA')
                 sys.exit(-1)
             if os.path.isfile(args.refGTF) is False:
-                reads_logger.error(f'[ERROR] You inputted fastq files to map but no reference annotation GTF')
+                reads_logger.error(f'[ERROR] You inputted reads (fastq, bam or sam) but no reference annotation GTF')
                 sys.exit(-1)
             if args.verbose:
-                reads_logger.debug(f'[INFO] You inputted reads, we will run sqanti_reads in simple mode for sample {fastq_files}')
+                reads_logger.debug(f'[INFO] You inputted reads, we will run sqanti_reads in simple mode for sample {reads_files}')
 
             # Update output directory to be args.OUTPUT instead of args.dir.
             # Built as an argv list (not a shell string) so it can be run without a
             # shell — see _run_qc_cmd.
             cmd_sqanti = [
                 "python", f"{sqantiqcPath}/sqanti3_qc.py",
-                "--isoforms", fastq_files,
+                "--isoforms", reads_files,
                 "--refGTF", args.refGTF,
                 "--refFasta", args.refFasta,
                 "--min_ref_len", str(args.min_ref_len),
                 "--aligner_choice", args.aligner_choice,
+                "--strand_source", args.strand_source,
                 "-t", str(args.cpus),
                 "-d", f"{args.OUTPUT}/{file_acc}",
                 "-o", sampleID,
                 "-s", str(args.sites),
                 "-n", str(args.chunks),
-                "--fasta",
             ]
+            # Aligned reads are used as they are; only a fastq file is mapped
+            if aligned_files is None:
+                cmd_sqanti.append("--fasta")
 
             reads_logger.debug(cmd_sqanti)
             qc_cmds.append(cmd_sqanti)
             continue
 
         # If none of the conditions are met, raise an error
-        reads_logger.error(f"ERROR: The file_acc you included in your design file ({file_acc}) does not correspond to .fastq, .gtf or directories with junctions and classification files in the {args.sqanti_dirs} or {args.input_dir} directory")
+        reads_logger.error(f"ERROR: The file_acc you included in your design file ({file_acc}) does not correspond to .fastq, .bam, .sam, .gtf or directories with junctions and classification files in the {args.sqanti_dirs} or {args.input_dir} directory")
         sys.exit(-1)
 
     # Run the per-sample SQANTI3-QC commands (simple mode), in parallel if --jobs>1.
