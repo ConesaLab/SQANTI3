@@ -134,6 +134,7 @@ class TestGetMethodRunSqanti3:
             min_ref_len=0, aligner_choice="minimap2", strand_source="tag",
             cpus=1, OUTPUT=str(tmp_path / "out"), sites="ATAC,GCAG,GTAG",
             chunks=1, jobs=1, minimap2_preset="splice", minimap2_args="",
+            minimap2_index=str(tmp_path / "genome.mmi"),
         )
         df = pd.DataFrame({"sampleID": ["S1", "S10", "S2"],
                            "file_acc": ["sample1", "sample10", "sample2"]})
@@ -161,6 +162,7 @@ class TestGetMethodRunSqanti3:
             min_ref_len=0, aligner_choice="minimap2", strand_source="flag",
             cpus=1, OUTPUT=str(tmp_path / "out"), sites="ATAC,GCAG,GTAG",
             chunks=1, jobs=1, minimap2_preset="splice", minimap2_args="",
+            minimap2_index=str(tmp_path / "genome.mmi"),
         )
         df = pd.DataFrame({"sampleID": ["S1", "S2", "S3", "S4"],
                            "file_acc": ["sample1", "sample2", "sample3", "sample4"]})
@@ -183,6 +185,8 @@ class TestGetMethodRunSqanti3:
         assert ["--fasta" in cmd for cmd in captured] == [False, False, True, True]
         assert all(cmd[cmd.index("--strand_source") + 1] == "flag"
                    for cmd in captured)
-        # Only the samples that minimap2 aligns get the minimap2 options
+        # Only the samples that minimap2 aligns get the minimap2 options and index
         assert (["--minimap2_preset" in cmd for cmd in captured]
+                == [False, True, True, True])
+        assert (["--minimap2_index" in cmd for cmd in captured]
                 == [False, True, True, True])

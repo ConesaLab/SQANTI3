@@ -8,7 +8,7 @@ import hashlib
 
 from src.reads_argparse import reads_argparser
 from src.module_logging import reads_logger, update_logger
-from src.commands import split_minimap2_args
+from src.commands import minimap2_index_command, split_minimap2_args
 from src.helpers import has_reference_sequences
 import logging
 
@@ -189,9 +189,37 @@ def _needs_alignment(reads_file: str) -> bool:
 
     return result
 
+def _share_minimap2_index(args, align_cmds: list[list[str]]) -> str | None:
+    """Give the SQANTI3-QC commands that align with minimap2 a single genome index, so that it is
+    not built again by each sample. The index is --minimap2_index if given; otherwise, with two or
+    more samples to align, it is built here with the same minimap2 options used to align.
+
+    :param args: SQANTI-reads arguments (refFasta, OUTPUT, cpus and the minimap2 options)
+    :param align_cmds: QC commands of the samples that minimap2 aligns; the index is added to them
+    :return: the index built here, to remove once the QC runs end, or None if none was built
+    :raises subprocess.CalledProcessError: if minimap2 fails to build the index
+    """
+    result = None
+    index = args.minimap2_index
+    if index is None and len(align_cmds) >= 2:
+        index = os.path.join(args.OUTPUT, f"{os.path.basename(args.refFasta)}."
+                                          f"{args.minimap2_preset.replace(':', '_')}.mmi")
+        reads_logger.info(f"Building the minimap2 index {index}, shared by the {len(align_cmds)} "
+                          f"samples to align")
+        subprocess.check_call(minimap2_index_command(args.minimap2_preset, args.minimap2_args,
+                                                     args.cpus, args.refFasta, index))
+        result = index
+    if index is not None:
+        for cmd in align_cmds:
+            cmd += ["--minimap2_index", index]
+
+    return result
+
 def get_method_runSQANTI3(args, df):
 
     qc_cmds = []
+    # QC commands of the samples that minimap2 aligns, which share its genome index
+    align_cmds = []
     design_accs = df['file_acc'].astype(str).tolist()
     for index, row in df.iterrows():
         file_acc = row['file_acc']
@@ -299,6 +327,7 @@ def get_method_runSQANTI3(args, df):
             if args.aligner_choice == "minimap2" and _needs_alignment(reads_files):
                 cmd_sqanti += ["--minimap2_preset", args.minimap2_preset,
                                f"--minimap2_args={args.minimap2_args}"]
+                align_cmds.append(cmd_sqanti)
 
             reads_logger.debug(cmd_sqanti)
             qc_cmds.append(cmd_sqanti)
@@ -311,7 +340,13 @@ def get_method_runSQANTI3(args, df):
     # Run the per-sample SQANTI3-QC commands (simple mode), in parallel if --jobs>1.
     if qc_cmds:
         reads_logger.info(f"Running SQANTI3-QC for {len(qc_cmds)} sample(s) with jobs={getattr(args, 'jobs', 1)}")
-        _run_parallel(_run_qc_cmd, qc_cmds, getattr(args, 'jobs', 1))
+        built_index = _share_minimap2_index(args, align_cmds)
+        try:
+            _run_parallel(_run_qc_cmd, qc_cmds, getattr(args, 'jobs', 1))
+        finally:
+            # The index built for this run is large (several GB for a mammalian genome)
+            if built_index is not None:
+                os.remove(built_index)
 
 def make_UJC_hash(args, df):
 
@@ -459,12 +494,17 @@ def main():
         args.refGTF = os.path.abspath(os.path.expanduser(args.refGTF))
     if args.refFasta:
         args.refFasta = os.path.abspath(os.path.expanduser(args.refFasta))
-    # Check the minimap2 arguments before running anything
+    # Check the minimap2 arguments and index before running anything
     try:
         split_minimap2_args(args.minimap2_args)
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(-1)
+    if args.minimap2_index:
+        args.minimap2_index = os.path.abspath(os.path.expanduser(args.minimap2_index))
+        if not os.path.isfile(args.minimap2_index):
+            print(f"ERROR: --minimap2_index {args.minimap2_index} not found", file=sys.stderr)
+            sys.exit(-1)
 
     # Ensure output directory exists
     if not os.path.exists(args.OUTPUT):

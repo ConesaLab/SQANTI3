@@ -31,6 +31,7 @@ def write_qc_parameters(args):
         f.write("GMAPindex\t" + (os.path.abspath(args.gmap_index) if args.gmap_index is not None else "NA" ) + "\n")
         f.write("Minimap2Preset\t" + str(args.minimap2_preset) + "\n")
         f.write("Minimap2Args\t" + (args.minimap2_args if args.minimap2_args else "NA") + "\n")
+        f.write("Minimap2Index\t" + (os.path.abspath(args.minimap2_index) if args.minimap2_index is not None else "NA") + "\n")
         f.write("OutputPrefix\t" + str(args.output) + "\n")
         f.write("OutputDirectory\t" + os.path.abspath(args.dir) + "\n")
         f.write("Coverage\t" + (os.path.abspath(args.coverage) if args.coverage is not None else "NA") + "\n" )

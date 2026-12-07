@@ -90,9 +90,29 @@ def split_minimap2_args(minimap2_args: str) -> list[str]:
 
     return result
 
+def minimap2_index_command(preset: str, minimap2_args: str, cpus: int, genome: str,
+                           index: str) -> list[str]:
+    """
+    Build the command that writes the minimap2 index (.mmi) of a genome with the same options
+    used to align, so the options that change the index (e.g. -k, -w, -I) are kept.
+
+    :param preset: minimap2 preset (--minimap2_preset)
+    :param minimap2_args: extra minimap2 arguments (--minimap2_args)
+    :param cpus: threads for minimap2
+    :param genome: genome FASTA file
+    :param index: index file to write
+    :return: the command as an argv list
+    :raises ValueError: if minimap2_args is not valid (see split_minimap2_args)
+    """
+    result = (["minimap2", "-x", preset] + MINIMAP2_OPTIONS.split()
+              + split_minimap2_args(minimap2_args)
+              + ["-t", str(cpus), "-d", index, genome])
+
+    return result
+
 def get_aligner_command(aligner_choice, genome, isoforms, annotation, 
                         outdir, corrSAM, n_cpu, gmap_index,logger=qc_logger,
-                        minimap2_preset="splice", minimap2_args=""):
+                        minimap2_preset="splice", minimap2_args="", minimap2_index=None):
     # Even though the speed does not change form the ifelse, this is cleaner
     match aligner_choice:
         case "gmap":
@@ -107,11 +127,12 @@ def get_aligner_command(aligner_choice, genome, isoforms, annotation,
         case "minimap2":
             logger.info("****Aligning reads with Minimap2...")
             extra = "".join(" " + shlex.quote(arg) for arg in split_minimap2_args(minimap2_args))
+            # A prebuilt index (--minimap2_index) replaces the genome FASTA for the alignment only
             cmd = MINIMAP2_CMD.format(
                 preset=minimap2_preset,
                 extra=extra,
                 cpus=n_cpu,
-                g=genome,
+                g=minimap2_index if minimap2_index else genome,
                 i=isoforms,
                 o=corrSAM,
             )

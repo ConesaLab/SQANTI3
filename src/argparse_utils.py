@@ -190,11 +190,14 @@ def qc_args_validation(args):
         sys.exit(1)
     custom_minimap2 = [option for option, value, default in
                        (("--minimap2_preset", args.minimap2_preset, "splice"),
-                        ("--minimap2_args", args.minimap2_args, ""))
+                        ("--minimap2_args", args.minimap2_args, ""),
+                        ("--minimap2_index", args.minimap2_index, None))
                        if value != default]
     if custom_minimap2 and not (args.fasta and args.aligner_choice == 'minimap2'):
         qc_logger.warning(f"{', '.join(custom_minimap2)} ignored: the input isoforms are not aligned "
                           f"with minimap2.")
+    elif args.minimap2_index is not None:
+        valid_file(args.minimap2_index, qc_logger)
 
     valid_fasta(args.refFasta,qc_logger)
 

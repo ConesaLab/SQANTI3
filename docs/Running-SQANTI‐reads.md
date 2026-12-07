@@ -69,6 +69,8 @@ When running in _simple_ mode, it will call SQANTI3-QC pipeline sequentially for
 - If FASTQ files (plain or gzipped) or unaligned BAM files (such as PacBio FL BAMs, without `@SQ` header lines) were inputted, call SQANTI3-QC and first map using minimap2 (by default, but can be changed to uLTRA; the minimap2 options can be changed with `--minimap2_preset` and `--minimap2_args`, e.g. `--minimap2_args='-ub'` for ONT reads of unknown orientation, see [minimap2 options](Running-SQANTI3-Quality-Control.md)), and second transform to GTF for isoform classification.  
 - If BAM/SAM files with the reads already aligned to the genome were inputted, call SQANTI3-QC with them instead of mapping (see [BAM/SAM input](Running-SQANTI3-Quality-Control.md)). If a sample has both a BAM/SAM and a FASTQ file, the BAM/SAM is used. The strand of each read is taken as set by `--strand_source` (default `tag`: the `ts` tag of minimap2 `-ax splice`).
 - If GTF files were inputted, it will call SQANTI3-QC directly for isoform classification.  
+
+The samples run one after the other unless `-j/--jobs` is given: with `-j 4`, four samples run at the same time, each with `--cpus` threads, so up to `jobs × cpus` cores are used. When two or more samples are aligned with minimap2, the genome index is built only once, in the output directory, shared by all of them and removed at the end; a prebuilt index can be given with `--minimap2_index`.
   
 Once the SQANTI3-QC pipeline is run within SQANTI-reads, it will automatically fill two columns in the design CSV file, **classification_file** and **junction_file**. These columns will include the names of the files generated for each **sampleID**. Each of these generated classification and junction files, will be stored within one sub-directory per sample, named as the **file_acc**. Next, it will calculate all the SQANTI-reads metrics. Finally, it will generate the plots and tables summarizing the metrics results.
 
@@ -117,6 +119,7 @@ usage: sqanti3_reads.py [-h] [--refFasta REFFASTA] --refGTF REFGTF -de
                         [--aligner_choice {minimap2,uLTRA}]
                         [--minimap2_preset {splice,splice:hq}]
                         [--minimap2_args MINIMAP2_ARGS]
+                        [--minimap2_index MINIMAP2_INDEX]
                         [--strand_source {tag,flag}] [-s SITES]
                         [--skip_hash] [-f INFACTOR] [-fl FACTORLVL]
                         [--skip_plots] [-t CPUS] [-n CHUNKS] [-j JOBS]
@@ -195,6 +198,13 @@ Analysis options:
                         of unknown orientation and annotated introns. Write it
                         with '=' and quotes, as the value starts with '-'. -t,
                         -o, -d, -x, -c and --paf-no-hit are not allowed
+  --minimap2_index MINIMAP2_INDEX
+                        minimap2 index (.mmi) of --refFasta, built with the
+                        same preset and arguments (e.g. minimap2 -x splice -d
+                        genome.mmi genome.fa), shared by the samples to align.
+                        Without it, the index is built once in the output
+                        directory when two or more samples are aligned, and
+                        removed at the end. Default: None
   --strand_source {tag,flag}
                         Strand given to each aligned read in SQANTI3-QC: 'tag'
                         uses the transcript strand tag (ts from minimap2, XS
