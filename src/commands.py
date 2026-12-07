@@ -1,6 +1,7 @@
 import logging
 import os
 import sys
+import shlex
 import shutil
 import subprocess
 import platform
@@ -14,7 +15,14 @@ sys.path.insert(0, utilitiesPath)
 GMAP_CMD = "gmap --cross-species -n 1 --max-intronlength-middle=2000000 --max-intronlength-ends=2000000 -L 3000000 -f samse -t {cpus} -D {dir} -d {name} -z sense_force {i} > {o}"
 # -G 2000000 matches GMAP's max intron length. With minimap2's 200 kb default, transcripts with
 # longer introns are split into supplementary alignments (issue #216).
-MINIMAP2_CMD = "minimap2 -ax splice --secondary=no -C5 -uf -G 2000000 -t {cpus} {g} {i} > {o}"
+MINIMAP2_OPTIONS = "--secondary=no -C5 -uf -G 2000000"
+# The preset (--minimap2_preset) goes first, because minimap2 resets every option given before -x.
+# {extra} holds --minimap2_args: they go after the default options, so they can change them
+MINIMAP2_CMD = "minimap2 -ax {preset} " + MINIMAP2_OPTIONS + "{extra} -t {cpus} {g} {i} > {o}"
+# Options that --minimap2_args cannot hold, because SQANTI3 sets them: threads (-t), output (-o),
+# index (-d), preset (-x, see --minimap2_preset) and PAF output (-c, --paf-no-hit)
+MINIMAP2_RESERVED_SHORT = "todxc"
+MINIMAP2_RESERVED_LONG = ["--paf-no-hit"]
 DESALT_CMD = "deSALT aln {dir} {i} -t {cpus} -x ccs -o {o}"
 ULTRA_CMD = "uLTRA pipeline {g} {a} {i} {o_dir} --t {cpus} --prefix {prefix} --isoseq"
 
@@ -61,8 +69,30 @@ ISOANNOT_PROG =  os.path.join(utilitiesPath, "IsoAnnotLite_SQ3.py")
 # PYTHONPATH
 PYTHONPATH = shutil.which('python')
 
+def split_minimap2_args(minimap2_args: str) -> list[str]:
+    """
+    Split the extra minimap2 arguments of --minimap2_args, as a shell would, and check that
+    none of them is an option that SQANTI3 sets itself.
+
+    :param minimap2_args: the arguments as one string, e.g. "-ub --junc-bed introns.bed"
+    :return: the arguments as a list
+    :raises ValueError: if the quotes are unbalanced or an argument is a reserved option
+    """
+    result = shlex.split(minimap2_args)
+    reserved = [arg for arg in result
+                if arg.split("=")[0] in MINIMAP2_RESERVED_LONG
+                or (arg.startswith("-") and not arg.startswith("--")
+                    and arg[1:2] != "" and arg[1] in MINIMAP2_RESERVED_SHORT)]
+    if reserved:
+        raise ValueError(f"--minimap2_args cannot hold {', '.join(reserved)}: SQANTI3 sets the threads "
+                         f"(-t), output (-o), index (-d), preset (-x, use --minimap2_preset) and the "
+                         f"SAM output format (-c, --paf-no-hit) of minimap2")
+
+    return result
+
 def get_aligner_command(aligner_choice, genome, isoforms, annotation, 
-                        outdir, corrSAM, n_cpu, gmap_index,logger=qc_logger):
+                        outdir, corrSAM, n_cpu, gmap_index,logger=qc_logger,
+                        minimap2_preset="splice", minimap2_args=""):
     # Even though the speed does not change form the ifelse, this is cleaner
     match aligner_choice:
         case "gmap":
@@ -76,7 +106,10 @@ def get_aligner_command(aligner_choice, genome, isoforms, annotation,
             )
         case "minimap2":
             logger.info("****Aligning reads with Minimap2...")
+            extra = "".join(" " + shlex.quote(arg) for arg in split_minimap2_args(minimap2_args))
             cmd = MINIMAP2_CMD.format(
+                preset=minimap2_preset,
+                extra=extra,
                 cpus=n_cpu,
                 g=genome,
                 i=isoforms,

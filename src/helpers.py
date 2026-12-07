@@ -301,10 +301,11 @@ def get_omitted_name(outdir, prefix):
     return omitted_name
 
 def align_isoforms(outdir, corrSAM, cpus, genome, isoforms, aligner_choice,
-                   gmap_index=None, annotation=None):
+                   gmap_index=None, annotation=None, minimap2_preset="splice", minimap2_args=""):
     """
     Clean up the isoform IDs and align the isoforms to the genome as corrSAM,
     unless corrSAM already exists. Returns the file with the cleaned up isoforms.
+    minimap2_preset and minimap2_args set the minimap2 options (--minimap2_preset, --minimap2_args).
     """
     qc_logger.info("Cleaning up isoform IDs...")
     isoforms = rename_isoform_seqids(isoforms, outdir)
@@ -315,7 +316,8 @@ def align_isoforms(outdir, corrSAM, cpus, genome, isoforms, aligner_choice,
     else:
         logFile = f"{os.path.dirname(corrSAM)}/logs/{aligner_choice}_alignment.log"
         cmd = get_aligner_command(aligner_choice, genome, isoforms, annotation,
-                                  outdir,corrSAM, cpus, gmap_index)
+                                  outdir,corrSAM, cpus, gmap_index,
+                                  minimap2_preset=minimap2_preset, minimap2_args=minimap2_args)
         run_command(cmd,qc_logger, logFile,description="aligning reads")
     return isoforms
 
@@ -403,13 +405,16 @@ def sequence_correction(
     gmap_index: Optional[str] = None,
     annotation: Optional[str] = None,
     strand_source: str = "tag",
-    aligned: bool = False
+    aligned: bool = False,
+    minimap2_preset: str = "splice",
+    minimap2_args: str = ""
     ) -> None:
     """
     Use the reference genome to correct the sequences (unless a pre-corrected GTF is given)
 
     strand_source: "tag" or "flag", how aligned isoforms are oriented (see BioReaders.transcript_strand)
     aligned: isoforms is a BAM/SAM with the sequences already aligned to the genome
+    minimap2_preset, minimap2_args: minimap2 options (--minimap2_preset, --minimap2_args)
     """
     qc_logger.info("**** Correcting sequences")
     corrGTF, corrSAM, corrFASTA, _ , _ = get_corr_filenames(outdir, output)
@@ -427,7 +432,7 @@ def sequence_correction(
                 use_aligned_isoforms(corrSAM, n_cpu, isoforms, genome_lengths, strand_source)
             else:
                 isoforms = align_isoforms(outdir, corrSAM, n_cpu, genome, isoforms, aligner_choice,
-                                          gmap_index, annotation)
+                                          gmap_index, annotation, minimap2_preset, minimap2_args)
 
             # Only primary alignments are used downstream; report the rest (issue #216)
             # Inside a chunk of a parallel run (chunks > 1), the warnings are logged after combining the chunks

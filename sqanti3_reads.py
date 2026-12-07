@@ -8,6 +8,8 @@ import hashlib
 
 from src.reads_argparse import reads_argparser
 from src.module_logging import reads_logger, update_logger
+from src.commands import split_minimap2_args
+from src.helpers import has_reference_sequences
 import logging
 
 __author__  = "carolina.monzo@csic.es"
@@ -174,6 +176,19 @@ def _find_sample_file(input_dir: str, file_acc: str,
 
     return result
 
+def _needs_alignment(reads_file: str) -> bool:
+    """Tell whether SQANTI3-QC aligns the reads of a file: FASTQ files and BAM/SAM files without
+    @SQ header lines (unaligned reads) are aligned, BAM/SAM files with them are used as they are.
+
+    :param reads_file: FASTQ, BAM or SAM file of a sample
+    :return: True if the reads are aligned by SQANTI3-QC
+    """
+    result = True
+    if reads_file.endswith((".bam", ".sam")):
+        result = not has_reference_sequences(reads_file)
+
+    return result
+
 def get_method_runSQANTI3(args, df):
 
     qc_cmds = []
@@ -279,6 +294,11 @@ def get_method_runSQANTI3(args, df):
             # SQANTI3-QC tells aligned from unaligned BAM/SAM files; a fastq file is always mapped
             if aligned_files is None:
                 cmd_sqanti.append("--fasta")
+            # The minimap2 options only go to the samples that minimap2 aligns. '=' keeps a
+            # value that starts with '-' from being taken for another option
+            if args.aligner_choice == "minimap2" and _needs_alignment(reads_files):
+                cmd_sqanti += ["--minimap2_preset", args.minimap2_preset,
+                               f"--minimap2_args={args.minimap2_args}"]
 
             reads_logger.debug(cmd_sqanti)
             qc_cmds.append(cmd_sqanti)
@@ -439,6 +459,12 @@ def main():
         args.refGTF = os.path.abspath(os.path.expanduser(args.refGTF))
     if args.refFasta:
         args.refFasta = os.path.abspath(os.path.expanduser(args.refFasta))
+    # Check the minimap2 arguments before running anything
+    try:
+        split_minimap2_args(args.minimap2_args)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(-1)
 
     # Ensure output directory exists
     if not os.path.exists(args.OUTPUT):

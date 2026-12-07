@@ -1,7 +1,7 @@
 import os, sys, json
 import gzip
 
-from src.commands import GFFREAD_PROG, run_command
+from src.commands import GFFREAD_PROG, run_command, split_minimap2_args
 from src.helpers import find_isoform_id_collisions, has_reference_sequences, is_alignment_file
 from src.module_logging import qc_logger, filter_logger, rescue_logger
 from src.parsers import read_counts_design, check_counts_design, count_file_samples
@@ -181,6 +181,20 @@ def qc_args_validation(args):
         sys.exit(1)
     if args.fasta:
         valid_unique_ids(args.isoforms, qc_logger)
+
+    # The minimap2 options are only used when minimap2 aligns the isoforms
+    try:
+        split_minimap2_args(args.minimap2_args)
+    except ValueError as e:
+        qc_logger.error(f"{e}. Abort!")
+        sys.exit(1)
+    custom_minimap2 = [option for option, value, default in
+                       (("--minimap2_preset", args.minimap2_preset, "splice"),
+                        ("--minimap2_args", args.minimap2_args, ""))
+                       if value != default]
+    if custom_minimap2 and not (args.fasta and args.aligner_choice == 'minimap2'):
+        qc_logger.warning(f"{', '.join(custom_minimap2)} ignored: the input isoforms are not aligned "
+                          f"with minimap2.")
 
     valid_fasta(args.refFasta,qc_logger)
 

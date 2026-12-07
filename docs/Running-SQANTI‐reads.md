@@ -66,7 +66,7 @@ python sqanti3_reads.py --design design.csv --refGTF hg38.ensGene.gtf --sqanti_d
 In the _simple_ mode, SQANTI-reads takes as (minimum) input a design CSV file with a column **sampleID** that includes the names of the samples (as we want them to be represented in the output), and a column **file_acc** with the name of the FASTQ, BAM/SAM or GTF/GFF files. It also requires the reference genome fasta, and reference annotation gtf.
 
 When running in _simple_ mode, it will call SQANTI3-QC pipeline sequentially for each sample to:  
-- If FASTQ files (plain or gzipped) or unaligned BAM files (such as PacBio FL BAMs, without `@SQ` header lines) were inputted, call SQANTI3-QC and first map using minimap2 (by default, but can be changed to uLTRA), and second transform to GTF for isoform classification.  
+- If FASTQ files (plain or gzipped) or unaligned BAM files (such as PacBio FL BAMs, without `@SQ` header lines) were inputted, call SQANTI3-QC and first map using minimap2 (by default, but can be changed to uLTRA; the minimap2 options can be changed with `--minimap2_preset` and `--minimap2_args`, e.g. `--minimap2_args='-ub'` for ONT reads of unknown orientation, see [minimap2 options](Running-SQANTI3-Quality-Control.md)), and second transform to GTF for isoform classification.  
 - If BAM/SAM files with the reads already aligned to the genome were inputted, call SQANTI3-QC with them instead of mapping (see [BAM/SAM input](Running-SQANTI3-Quality-Control.md)). If a sample has both a BAM/SAM and a FASTQ file, the BAM/SAM is used. The strand of each read is taken as set by `--strand_source` (default `tag`: the `ts` tag of minimap2 `-ax splice`).
 - If GTF files were inputted, it will call SQANTI3-QC directly for isoform classification.  
   
@@ -114,7 +114,10 @@ usage: sqanti3_reads.py [-h] [--refFasta REFFASTA] --refGTF REFGTF -de
                         [--config CONFIG] [--all_tables] [--pca_tables]
                         [--min_ref_len MIN_REF_LEN] [-ge ANNOTEXP]
                         [-je JXNEXP] [-pc PERCCOV] [-pj PERCMAXJXN]
-                        [--aligner_choice {minimap2,uLTRA}] [-s SITES]
+                        [--aligner_choice {minimap2,uLTRA}]
+                        [--minimap2_preset {splice,splice:hq}]
+                        [--minimap2_args MINIMAP2_ARGS]
+                        [--strand_source {tag,flag}] [-s SITES]
                         [--skip_hash] [-f INFACTOR] [-fl FACTORLVL]
                         [--skip_plots] [-t CPUS] [-n CHUNKS] [-j JOBS]
                         [--force_id_ignore] [--verbose] [-v]
@@ -180,6 +183,23 @@ Filtering options:
 Analysis options:
   --aligner_choice {minimap2,uLTRA}
                         Default: minimap2
+  --minimap2_preset {splice,splice:hq}
+                        minimap2 preset given to SQANTI3-QC: 'splice' for
+                        noisy long reads (ONT, PacBio CLR), 'splice:hq' for
+                        accurate ones (PacBio HiFi/CCS). Default: splice
+  --minimap2_args MINIMAP2_ARGS
+                        Extra minimap2 arguments given to SQANTI3-QC, added
+                        after the default ones (--secondary=no -C5 -uf -G
+                        2000000) so they can change them, e.g.
+                        --minimap2_args='-ub --junc-bed introns.bed' for reads
+                        of unknown orientation and annotated introns. Write it
+                        with '=' and quotes, as the value starts with '-'. -t,
+                        -o, -d, -x, -c and --paf-no-hit are not allowed
+  --strand_source {tag,flag}
+                        Strand given to each aligned read in SQANTI3-QC: 'tag'
+                        uses the transcript strand tag (ts from minimap2, XS
+                        from other aligners) and the SAM flag when there is no
+                        tag; 'flag' always uses the SAM flag. Default: tag
   -s SITES, --sites SITES
                         Set of splice sites to be considered as canonical
                         (comma-separated list of splice sites). Default:

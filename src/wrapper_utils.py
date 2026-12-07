@@ -1,5 +1,5 @@
 import subprocess
-import sys, shutil
+import sys, shutil, shlex
 import yaml, os
 from src.qc_argparse import qc_argparse
 from src.filter_argparse import filter_argparse
@@ -173,9 +173,21 @@ def flatten_dict(d):
             items.append((k, v))
     return dict(items)
 
+def format_option(key, value):
+    """Format one option. A value that starts with '-' (e.g. minimap2_args) is quoted and joined with
+    '=', or argparse would take it for another option."""
+    if value is True or value == "True" or value == "true":
+        result = f'--{key}'
+    elif isinstance(value, str) and value.startswith('-'):
+        result = f'--{key}={shlex.quote(value)}'
+    else:
+        result = f'--{key} {value}'
+
+    return result
+
 def format_options(options):
     """Convert a dictionary of options into a command-line argument string."""
-    return ' '.join(f'--{key}' if value is True or value == "True" or value == "true" else f'--{key} {value}' for key, value in options.items() if value not in ['',False])
+    return ' '.join(format_option(key, value) for key, value in options.items() if value not in ['',False])
 
 def validate_user_options(user_options, valid_keys):
     """Check if any user option is not in the list of valid keys."""

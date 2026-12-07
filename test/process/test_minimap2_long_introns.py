@@ -52,7 +52,7 @@ def long_intron_fasta(tmp_path):
 def test_long_introns_not_split(long_intron_fasta, tmp_path):
     fasta, n_transcripts = long_intron_fasta
     sam = tmp_path / "long_introns.sam"
-    cmd = MINIMAP2_CMD.format(cpus=2, g=GENOME, i=fasta, o=sam)
+    cmd = MINIMAP2_CMD.format(preset="splice", extra="", cpus=2, g=GENOME, i=fasta, o=sam)
     subprocess.run(cmd, shell=True, check=True, stderr=subprocess.DEVNULL)
 
     records = defaultdict(list)

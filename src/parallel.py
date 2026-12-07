@@ -304,7 +304,8 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
         _, all_sam, _, _, _ = get_corr_filenames(SPLIT_ROOT_DIR, args.output)
         renamed_isoforms = align_isoforms(SPLIT_ROOT_DIR, all_sam, args.cpus, args.refFasta,
                                           args.isoforms, args.aligner_choice,
-                                          args.gmap_index, args.refGTF)
+                                          args.gmap_index, args.refGTF,
+                                          args.minimap2_preset, args.minimap2_args)
         # Chunk of every cleaned up isoform ID: the chunks and the renamed file keep the input order
         chunk_sizes = []
         for _, chunk_file in split_outs:

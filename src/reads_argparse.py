@@ -32,6 +32,8 @@ def reads_argparser():
    
     pa = parser.add_argument_group("Analysis options")
     pa.add_argument('--aligner_choice', type=str, choices=['minimap2', "uLTRA"], default='minimap2', help="\t\tDefault: minimap2")
+    pa.add_argument("--minimap2_preset", choices=['splice', 'splice:hq'], default='splice', help="\t\tminimap2 preset given to SQANTI3-QC: 'splice' for noisy long reads (ONT, PacBio CLR), 'splice:hq' for accurate ones (PacBio HiFi/CCS). Default: splice")
+    pa.add_argument("--minimap2_args", default='', help="\t\tExtra minimap2 arguments given to SQANTI3-QC, added after the default ones (--secondary=no -C5 -uf -G 2000000) so they can change them, e.g. --minimap2_args='-ub --junc-bed introns.bed' for reads of unknown orientation and annotated introns. Write it with '=' and quotes, as the value starts with '-'. -t, -o, -d, -x, -c and --paf-no-hit are not allowed")
     pa.add_argument("--strand_source", choices=['tag', 'flag'], default='tag', help="\t\tStrand given to each aligned read in SQANTI3-QC: 'tag' uses the transcript strand tag (ts from minimap2, XS from other aligners) and the SAM flag when there is no tag; 'flag' always uses the SAM flag. Default: tag")
     pa.add_argument('-s','--sites', type=str, default="ATAC,GCAG,GTAG", help='\t\tSet of splice sites to be considered as canonical (comma-separated list of splice sites). Default: GTAG,GCAG,ATAC.', required=False)
     pa.add_argument('--skip_hash', dest="SKIPHASH", action='store_true', help='Skip UJC hashing and read the already-hashed reads_classification straight from --sqanti_dirs. Use when the classification files already carry a jxnHash column (avoids re-hashing).')

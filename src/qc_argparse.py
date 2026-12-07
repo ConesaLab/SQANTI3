@@ -24,6 +24,8 @@ def qc_argparse():
     apa.add_argument("--aligner_choice", choices=['minimap2', 'deSALT', 'gmap', "uLTRA"], default='minimap2', help="Select your aligner of choice: minimap2, deSALT, gmap, uLTRA (default: %(default)s)")
     apa.add_argument('-x','--gmap_index', help='Path and prefix of the reference index created by gmap_build. Mandatory if using GMAP .')
     apa.add_argument("--strand_source", choices=['tag', 'flag'], default='tag', help="Strand given to each aligned isoform: 'tag' uses the transcript strand tag (ts from minimap2, XS from other aligners) and the SAM flag when there is no tag; 'flag' always uses the SAM flag (default: %(default)s)")
+    apa.add_argument("--minimap2_preset", choices=['splice', 'splice:hq'], default='splice', help="minimap2 preset: 'splice' for noisy long reads (ONT, PacBio CLR), 'splice:hq' for accurate ones (PacBio HiFi/CCS) (default: %(default)s)")
+    apa.add_argument("--minimap2_args", default='', help="Extra minimap2 arguments, added after the default ones (--secondary=no -C5 -uf -G 2000000) so they can change them, e.g. --minimap2_args='-ub --junc-bed introns.bed' for reads of unknown orientation and annotated introns. Write it with '=' and quotes, as the value starts with '-'. -t, -o, -d, -x, -c and --paf-no-hit are not allowed")
 
     # ORF prediction
     apo = ap.add_argument_group("ORF prediction")

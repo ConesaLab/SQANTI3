@@ -88,6 +88,8 @@ qc:
     window: 20
     aligner_choice: minimap2
     strand_source: tag
+    minimap2_preset: splice
+    minimap2_args: ''
     gmap_index: ''
     include_ORF: false
     orf_input: ''
