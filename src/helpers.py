@@ -9,6 +9,7 @@ from typing import Dict, Optional
 from Bio import SeqIO #type: ignore
 from Bio.SeqIO.FastaIO import SimpleFastaParser #type: ignore
 from Bio.SeqIO.QualityIO import FastqGeneralIterator #type: ignore
+import pysam #type: ignore
 
 from src.utilities.cupcake.sequence.err_correct_w_genome import err_correct
 from src.utilities.cupcake.sequence.sam_to_gff3 import convert_sam_to_gff3
@@ -45,21 +46,60 @@ def uncompressed_size(input_file):
     with gzip.open(input_file, mode="rb") as h:
         return sum(len(block) for block in iter(lambda: h.read(1 << 20), b''))
 
+def is_alignment_file(input_file):
+    """
+    :return: True if the file is a BAM or SAM file (by its extension)
+    """
+    return input_file.endswith(('.bam', '.sam'))
+
+def has_reference_sequences(alignment_file):
+    """
+    Tell aligned from unaligned reads in a BAM/SAM file: an alignment to a genome lists the genome
+    sequences in its header (@SQ lines), while unaligned reads, such as the BAM files of PacBio, do not.
+
+    :param alignment_file: BAM or SAM file
+    :return: True if the header has @SQ lines
+    :raises SystemExit: if the file cannot be read as BAM/SAM
+    """
+    try:
+        alignment = pysam.AlignmentFile(alignment_file, check_sq=False)
+    except (OSError, ValueError) as e:
+        qc_logger.error(f"{alignment_file} cannot be read as a BAM/SAM file ({e}). Abort!")
+        sys.exit(1)
+    result = alignment.nreferences > 0
+    alignment.close()
+
+    return result
+
 def read_fasta_fastq(input_fasta):
     """
     Iterate over a FASTA or FASTQ file (autodetected, can be gzipped) without building SeqRecords,
     which is much faster for large read files. FASTQ qualities are not returned.
+    A BAM/SAM file of unaligned reads gives the read name and sequence of each primary record.
 
     :return: generator of (title, sequence); title is the full header line without '>' or '@'
     """
-    open_function = gzip.open if input_fasta.endswith('.gz') else open
-    is_fastq = is_fastq_file(input_fasta)
-    with open_function(input_fasta, mode="rt") as h:
-        if is_fastq:
-            for title, seq, _ in FastqGeneralIterator(h):
-                yield title, seq
-        else:
-            yield from SimpleFastaParser(h)
+    if input_fasta.endswith('.bam'):
+        with pysam.AlignmentFile(input_fasta, check_sq=False) as alignment:
+            for read in alignment:
+                if not (read.is_secondary or read.is_supplementary) and read.query_sequence:
+                    yield read.query_name, read.query_sequence
+    elif input_fasta.endswith('.sam'):
+        # Read as text: pysam cannot iterate over a SAM file without @SQ lines
+        with open(input_fasta) as h:
+            for line in h:
+                fields = line.split('\t', 10)
+                if not line.startswith('@') and not int(fields[1]) & (256 | 2048) and fields[9] != '*':
+                    yield fields[0], fields[9]
+    else:
+        open_function = gzip.open if input_fasta.endswith('.gz') else open
+        is_fastq = is_fastq_file(input_fasta)
+        with open_function(input_fasta, mode="rt") as h:
+            if is_fastq:
+                for title, seq, _ in FastqGeneralIterator(h):
+                    yield title, seq
+            else:
+                yield from SimpleFastaParser(h)
 
 def find_isoform_id_collisions(input_fasta):
     """
@@ -67,7 +107,7 @@ def find_isoform_id_collisions(input_fasta):
     Duplicated IDs give duplicated isoforms downstream (issue #216), so they must be detected before
     aligning.
 
-    :param input_fasta: fasta or fastq, autodetected. Can be gzipped.
+    :param input_fasta: fasta or fastq, autodetected. Can be gzipped, or a BAM/SAM of unaligned reads.
     :return: dict of (clean ID --> list of original IDs), only for IDs shared by more than one sequence
     """
     originals = defaultdict(list)
@@ -84,7 +124,7 @@ def rename_isoform_seqids(input_fasta, out_dir):
     - "PB.1.1|chr1:10-100|xxxxxx" becomes "PB.1.1"
     - "transcript_name some_annotation" becomes "transcript_name"
 
-    :param input_fasta: Could be either fasta or fastq, autodetect. Can be gzipped.
+    :param input_fasta: Could be either fasta or fastq, autodetect. Can be gzipped, or a BAM/SAM of unaligned reads.
     :param out_dir: directory for the output, so nothing is written next to the input (it may be read-only)
     :return: output fasta (<out_dir>/<input name>.renamed.fasta) with the cleaned up sequence IDs
     """

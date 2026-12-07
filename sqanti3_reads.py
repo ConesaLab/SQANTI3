@@ -40,6 +40,9 @@ utilitiesPath = os.path.join(os.path.dirname(os.path.realpath(__file__)), "src/u
 sys.path.insert(0, utilitiesPath)
 sqantiqcPath = os.path.join(os.path.dirname(os.path.realpath(__file__)))
 
+# Extensions of the read files of a sample: FASTQ, plain or gzipped
+FASTQ_EXTENSIONS = (".fastq", ".fastq.gz", ".fq", ".fq.gz")
+
 
 def _run_parallel(func, items, jobs):
     """Run func(item) over items, in parallel with a thread pool when jobs>1.
@@ -124,7 +127,8 @@ def _matches_file_acc(file_name: str, file_acc: str, extension: str) -> bool:
 
     return result
 
-def _find_sample_file(input_dir: str, file_acc: str, extension: str,
+def _find_sample_file(input_dir: str, file_acc: str,
+                      extension: str | tuple[str, ...],
                       design_accs: list[str]) -> str | None:
     """Find the input file of one sample in the raw data directory.
 
@@ -136,7 +140,8 @@ def _find_sample_file(input_dir: str, file_acc: str, extension: str,
     Args:
         input_dir: Directory with the FASTQ/GTF files of the samples.
         file_acc: File accession of the sample.
-        extension: fnmatch pattern of the extension, e.g. ".fastq".
+        extension: fnmatch pattern of the extension, e.g. ".fastq", or
+            a tuple of patterns, any of which can match.
         design_accs: File accessions of all the samples in the design.
 
     Returns:
@@ -146,14 +151,16 @@ def _find_sample_file(input_dir: str, file_acc: str, extension: str,
         SystemExit: If several files match, since picking one of them
             would be arbitrary.
     """
+    patterns = (extension,) if isinstance(extension, str) else extension
     longer_accs = [acc for acc in design_accs
                    if acc != file_acc and acc.startswith(file_acc)]
     file_names = os.listdir(input_dir) if os.path.isdir(input_dir) else []
     candidates = sorted(
         name for name in file_names
-        if _matches_file_acc(name, file_acc, extension)
-        and not any(_matches_file_acc(name, acc, extension)
-                    for acc in longer_accs)
+        if any(_matches_file_acc(name, file_acc, pattern)
+               for pattern in patterns)
+        and not any(_matches_file_acc(name, acc, pattern)
+                    for acc in longer_accs for pattern in patterns)
         and os.path.isfile(os.path.join(input_dir, name))
     )
     if len(candidates) > 1:
@@ -233,13 +240,14 @@ def get_method_runSQANTI3(args, df):
             qc_cmds.append(cmd_sqanti)
             continue
 
-        # Check for reads already aligned to the genome (.bam or .sam), used instead of
-        # mapping a .fastq file of the same sample
+        # Check for reads in a .bam or .sam file, used instead of a .fastq file of the same
+        # sample. SQANTI3-QC uses the alignments of an aligned file, and aligns the reads of
+        # an unaligned one (e.g. PacBio BAM, without @SQ header lines)
         aligned_files = _find_sample_file(args.input_dir, str(file_acc), ".[bs]am", design_accs)
-        fastq_files = _find_sample_file(args.input_dir, str(file_acc), ".fastq", design_accs)
+        fastq_files = _find_sample_file(args.input_dir, str(file_acc), FASTQ_EXTENSIONS, design_accs)
         if aligned_files is not None and fastq_files is not None:
             reads_logger.info(f"Both {aligned_files} and {fastq_files} match file_acc {file_acc}: "
-                              f"using the aligned reads of {aligned_files}")
+                              f"using the reads of {aligned_files}")
         reads_files = aligned_files if aligned_files is not None else fastq_files
         if reads_files is not None:
             if not args.refFasta or os.path.isfile(args.refFasta) is False:
@@ -268,7 +276,7 @@ def get_method_runSQANTI3(args, df):
                 "-s", str(args.sites),
                 "-n", str(args.chunks),
             ]
-            # Aligned reads are used as they are; only a fastq file is mapped
+            # SQANTI3-QC tells aligned from unaligned BAM/SAM files; a fastq file is always mapped
             if aligned_files is None:
                 cmd_sqanti.append("--fasta")
 
@@ -277,7 +285,7 @@ def get_method_runSQANTI3(args, df):
             continue
 
         # If none of the conditions are met, raise an error
-        reads_logger.error(f"ERROR: The file_acc you included in your design file ({file_acc}) does not correspond to .fastq, .bam, .sam, .gtf or directories with junctions and classification files in the {args.sqanti_dirs} or {args.input_dir} directory")
+        reads_logger.error(f"ERROR: The file_acc you included in your design file ({file_acc}) does not correspond to .fastq(.gz), .fq(.gz), .bam, .sam, .gtf or directories with junctions and classification files in the {args.sqanti_dirs} or {args.input_dir} directory")
         sys.exit(-1)
 
     # Run the per-sample SQANTI3-QC commands (simple mode), in parallel if --jobs>1.

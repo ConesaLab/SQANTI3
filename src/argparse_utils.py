@@ -2,7 +2,7 @@ import os, sys, json
 import gzip
 
 from src.commands import GFFREAD_PROG, run_command
-from src.helpers import find_isoform_id_collisions
+from src.helpers import find_isoform_id_collisions, has_reference_sequences, is_alignment_file
 from src.module_logging import qc_logger, filter_logger, rescue_logger
 from src.parsers import read_counts_design, check_counts_design, count_file_samples
 from src.utilities.rescue.evidence_check import target_count_rules, check_design_for_rules
@@ -156,8 +156,11 @@ def contains_gene_name(filepath):
 def qc_args_validation(args):
     # Required arguments
     valid_file(args.isoforms,qc_logger)
-    # Sequences already aligned to the genome (BAM/SAM) are used as they are, instead of aligning them
-    args.aligned = args.isoforms.endswith(('.bam', '.sam'))
+    # Sequences already aligned to the genome (BAM/SAM) are used as they are, instead of aligning them.
+    # A BAM/SAM without genome sequences in its header holds unaligned reads (e.g. PacBio), which are
+    # aligned like a FASTA/FASTQ file
+    alignment_input = is_alignment_file(args.isoforms)
+    args.aligned = alignment_input and has_reference_sequences(args.isoforms)
     if args.isoforms.endswith('.gtf') or args.isoforms.endswith('.gff'):
         args.fasta = False
     elif args.aligned:
@@ -167,6 +170,10 @@ def qc_args_validation(args):
             qc_logger.warning(f"--aligner_choice {args.aligner_choice} is ignored: the input isoforms "
                               f"are already aligned (BAM/SAM).")
         args.fasta = False
+    elif alignment_input:
+        qc_logger.info(f"{args.isoforms} has no reference sequences in its header (@SQ lines): "
+                       f"its reads are taken as unaligned and aligned with {args.aligner_choice}.")
+        args.fasta = True
     elif valid_fasta(args.isoforms,qc_logger,allow_gz=True):
         args.fasta = True
     else:

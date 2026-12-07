@@ -1,6 +1,6 @@
 """
-Aligned BAM/SAM given as --isoforms: detection, check against the genome, unmapped report and
-split into chunks.
+BAM/SAM given as --isoforms: detection of aligned and unaligned reads, check against the genome,
+unmapped report and split into chunks.
 """
 import os
 import shutil
@@ -10,8 +10,9 @@ import pysam
 import pytest
 
 from src.argparse_utils import qc_args_validation
-from src.helpers import check_alignment_genome, report_unmapped_isoforms, use_aligned_isoforms
-from src.parallel import split_aligned_input
+from src.helpers import (check_alignment_genome, read_fasta_fastq, report_unmapped_isoforms,
+                         use_aligned_isoforms)
+from src.parallel import split_aligned_input, split_fasta_input
 from src.qc_argparse import qc_argparse
 
 main_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
@@ -28,8 +29,25 @@ RECORDS = ("read1\t0\tchr1\t11\t60\t20M100N20M\t*\t0\t0\t*\t*\tts:A:+\n"
            "read3\t4\t*\t0\t0\t*\t*\t0\t0\tACGTACGT\t*\n")
 
 
+# Unaligned reads (e.g. PacBio): no @SQ lines, every record with flag 4. readB has a secondary record
+UNALIGNED = ("@HD\tVN:1.6\tSO:unknown\n@RG\tID:movie1\tPL:PACBIO\n"
+             "readA\t4\t*\t0\t0\t*\t*\t0\t0\tACGTACGTAC\t*\n"
+             "readB\t4\t*\t0\t0\t*\t*\t0\t0\tGGGGCCCCAAAATTTT\t*\n"
+             "readB\t260\t*\t0\t0\t*\t*\t0\t0\tGGGG\t*\n"
+             "readC\t4\t*\t0\t0\t*\t*\t0\t0\tTTTTTTTT\t*\n")
+
+
 def write_sam(path, text):
     path.write_text(text)
+    return str(path)
+
+
+def write_alignment(path, text):
+    """Write a SAM text as SAM or, if path ends in .bam, as BAM."""
+    sam = write_sam(path.with_suffix(".sam"), text)
+    if path.suffix == ".bam":
+        pysam.view("-b", "-o", str(path), sam, catch_stdout=False)
+        os.remove(sam)
     return str(path)
 
 
@@ -43,16 +61,36 @@ def validate(tmp_path, isoforms, *extra):
 
 @pytest.mark.parametrize("name", ["aln.bam", "aln.sam"])
 def test_bam_and_sam_are_aligned_input(tmp_path, name):
-    isoforms = tmp_path / name
-    isoforms.write_text("")
-    args = validate(tmp_path, str(isoforms))
+    isoforms = write_alignment(tmp_path / name, HEADER)
+    args = validate(tmp_path, isoforms)
     assert args.aligned and not args.fasta
 
 
+@pytest.mark.parametrize("name", ["reads.bam", "reads.sam"])
+def test_bam_and_sam_without_sq_are_unaligned_reads(tmp_path, name, caplog):
+    isoforms = write_alignment(tmp_path / name, UNALIGNED)
+    args = validate(tmp_path, isoforms)
+    assert args.fasta and not args.aligned
+    assert "taken as unaligned" in caplog.text
+
+
+def test_unaligned_reads_with_duplicated_ids_abort(tmp_path):
+    isoforms = write_alignment(tmp_path / "reads.bam", UNALIGNED + "readA\t4\t*\t0\t0\t*\t*\t0\t0\tAC\t*\n")
+    with pytest.raises(SystemExit):
+        validate(tmp_path, isoforms)
+
+
+def test_unreadable_bam_aborts(tmp_path, caplog):
+    isoforms = tmp_path / "broken.bam"
+    isoforms.write_text("not a BAM file")
+    with pytest.raises(SystemExit):
+        validate(tmp_path, str(isoforms))
+    assert "cannot be read as a BAM/SAM file" in caplog.text
+
+
 def test_fasta_and_aligner_ignored_with_aligned_input(tmp_path, caplog):
-    isoforms = tmp_path / "aln.bam"
-    isoforms.write_text("")
-    args = validate(tmp_path, str(isoforms), "--fasta", "--aligner_choice", "uLTRA")
+    isoforms = write_alignment(tmp_path / "aln.bam", HEADER)
+    args = validate(tmp_path, isoforms, "--fasta", "--aligner_choice", "uLTRA")
     assert args.aligned and not args.fasta
     assert "--fasta is ignored" in caplog.text
     assert "--aligner_choice uLTRA is ignored" in caplog.text
@@ -64,10 +102,29 @@ def test_gtf_is_not_aligned_input(tmp_path):
 
 
 def test_fusion_needs_gtf(tmp_path):
-    isoforms = tmp_path / "aln.bam"
-    isoforms.write_text("")
+    isoforms = write_alignment(tmp_path / "aln.bam", HEADER)
     with pytest.raises(SystemExit):
-        validate(tmp_path, str(isoforms), "--is_fusion")
+        validate(tmp_path, isoforms, "--is_fusion")
+
+
+### Unaligned reads in a BAM/SAM file ###
+
+@pytest.mark.parametrize("name", ["reads.bam", "reads.sam"])
+def test_unaligned_reads_are_read_as_sequences(tmp_path, name):
+    isoforms = write_alignment(tmp_path / name, UNALIGNED)
+    assert list(read_fasta_fastq(isoforms)) == [("readA", "ACGTACGTAC"), ("readB", "GGGGCCCCAAAATTTT"),
+                                                 ("readC", "TTTTTTTT")]
+
+
+def test_unaligned_reads_split_like_fastq(tmp_path):
+    isoforms = write_alignment(tmp_path / "reads.bam", UNALIGNED)
+    fastq = write_sam(tmp_path / "reads.fastq", "".join(f"@{name}\n{seq}\n+\n{'I' * len(seq)}\n"
+                                                         for name, seq in read_fasta_fastq(isoforms)))
+    from_bam = split_fasta_input(isoforms, str(tmp_path / "bam_splits"), 2)
+    from_fastq = split_fasta_input(fastq, str(tmp_path / "fastq_splits"), 2)
+    assert len(from_bam) == len(from_fastq) == 2
+    for (_, bam_chunk), (_, fastq_chunk) in zip(from_bam, from_fastq):
+        assert open(bam_chunk).read() == open(fastq_chunk).read()
 
 
 ### Check against the genome ###

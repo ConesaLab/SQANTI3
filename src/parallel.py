@@ -17,7 +17,7 @@ from src.qc_pipeline import run
 from src.parsers import reference_parser
 from src.helpers import (
     align_isoforms, use_aligned_isoforms, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, rename_novel_genes, 
-    get_supplementary_name, get_unmapped_name, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
+    get_supplementary_name, get_unmapped_name, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
 from src.qc_output import (
     cleanup, generate_report, generate_tusco_report, write_classification_output, write_isoform_hits, write_junction_output, write_omitted_isoforms, write_collapsed_GFF_with_CDS)
 from src.module_logging import qc_logger
@@ -34,7 +34,8 @@ def natural_sort_key(s):
 
 def split_fasta_input(isoforms, split_root_dir, chunks):
     """
-    Split a FASTA or FASTQ file into at most `chunks` FASTA files, one per directory in split_root_dir.
+    Split a FASTA or FASTQ file (or a BAM/SAM of unaligned reads) into at most `chunks` FASTA files,
+    one per directory in split_root_dir.
 
     :return: list of (chunk directory, chunk FASTA file)
     """
@@ -42,9 +43,14 @@ def split_fasta_input(isoforms, split_root_dir, chunks):
     # in input order, and a new chunk starts once ~file_size/chunks bytes of input have been read,
     # as in the GTF branch. Chunks are written as FASTA: FASTQ qualities are not used downstream.
     # Gzipped input uses its uncompressed size, so it is split exactly like the decompressed file.
-    file_size = uncompressed_size(isoforms)
+    # A BAM/SAM of unaligned reads is split like the same reads in FASTQ, measured in a first pass.
+    if is_alignment_file(isoforms):
+        is_fastq = True
+        file_size = sum(len(title) + 2 * len(seq) + 6 for title, seq in read_fasta_fastq(isoforms))
+    else:
+        is_fastq = is_fastq_file(isoforms)
+        file_size = uncompressed_size(isoforms)
     target_chunk_bytes = max(1, file_size // chunks + (1 if file_size % chunks else 0))
-    is_fastq = is_fastq_file(isoforms)
 
     split_outs = []
     current_f = None

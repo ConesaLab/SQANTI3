@@ -95,6 +95,20 @@ class TestFindSampleFile:
         with pytest.raises(SystemExit):
             _find_sample_file(str(tmp_path), "sample1", ".fastq", ["sample1"])
 
+    @pytest.mark.parametrize("name", ["sample1.fastq.gz", "sample1.fq",
+                                      "sample1_pass.fq.gz"])
+    def test_gzipped_and_fq_reads(self, tmp_path, name):
+        _touch(tmp_path, name, "sample10.fastq.gz")
+        assert _find_sample_file(
+            str(tmp_path), "sample1", sqanti3_reads.FASTQ_EXTENSIONS,
+            ["sample1", "sample10"]) == str(tmp_path / name)
+
+    def test_plain_and_gzipped_reads_are_ambiguous(self, tmp_path):
+        _touch(tmp_path, "sample1.fastq", "sample1.fastq.gz")
+        with pytest.raises(SystemExit):
+            _find_sample_file(str(tmp_path), "sample1",
+                              sqanti3_reads.FASTQ_EXTENSIONS, ["sample1"])
+
     def test_directories_are_ignored(self, tmp_path):
         (tmp_path / "sample1.fastq").mkdir()
         assert _find_sample_file(
@@ -138,7 +152,7 @@ class TestGetMethodRunSqanti3:
         raw = tmp_path / "raw"
         raw.mkdir()
         _touch(raw, "sample1.fastq", "sample1.bam", "sample1.bam.bai",
-               "sample2_pass.sam", "sample3.fastq")
+               "sample2_pass.sam", "sample3.fastq", "sample4_pass.fq.gz")
         _touch(tmp_path, "genome.fa", "annotation.gtf")
         args = SimpleNamespace(
             sqanti_dirs=None, input_dir=str(raw), verbose=False,
@@ -148,8 +162,8 @@ class TestGetMethodRunSqanti3:
             cpus=1, OUTPUT=str(tmp_path / "out"), sites="ATAC,GCAG,GTAG",
             chunks=1, jobs=1,
         )
-        df = pd.DataFrame({"sampleID": ["S1", "S2", "S3"],
-                           "file_acc": ["sample1", "sample2", "sample3"]})
+        df = pd.DataFrame({"sampleID": ["S1", "S2", "S3", "S4"],
+                           "file_acc": ["sample1", "sample2", "sample3", "sample4"]})
         captured = []
         monkeypatch.setattr(sqanti3_reads, "sqantiqcPath", str(tmp_path),
                             raising=False)
@@ -159,8 +173,9 @@ class TestGetMethodRunSqanti3:
         isoforms = [cmd[cmd.index("--isoforms") + 1] for cmd in captured]
         assert isoforms == [str(raw / "sample1.bam"),
                             str(raw / "sample2_pass.sam"),
-                            str(raw / "sample3.fastq")]
-        # Only the fastq file is mapped; every sample gets the strand source
-        assert ["--fasta" in cmd for cmd in captured] == [False, False, True]
+                            str(raw / "sample3.fastq"),
+                            str(raw / "sample4_pass.fq.gz")]
+        # Only the fastq files get --fasta; every sample gets the strand source
+        assert ["--fasta" in cmd for cmd in captured] == [False, False, True, True]
         assert all(cmd[cmd.index("--strand_source") + 1] == "flag"
                    for cmd in captured)

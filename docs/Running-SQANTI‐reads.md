@@ -37,7 +37,7 @@ To run SQANTI-reads in _fast_ mode, you must first, run SQANTI3-QC on all your s
 
 We recommend using _fast_ mode, this ensures you can easily parallelize your work and have more control over mapping parameters. The usual reads pre-processing pipelines for ONT and PacBio to run SQANTI-reads include:  
 - For ONT: Running pychopper to strand the reads, remove primers and polyA tails.  
-- For PacBio: Running lima and refine from IsoSeq pipeline, and ```bamtools convert -format fastq -in fl.bam``` to transform PacBio FL bams into fastq files for mapping.  
+- For PacBio: Running lima and refine from IsoSeq pipeline. The resulting unaligned FL BAM files can be given to SQANTI3-QC and SQANTI-reads as they are, with no need to convert them to FASTQ.  
 - Common next steps: mapping with minimap2, transforming to gtf using spliced_bam2gff and running SQANTI3-QC.
 
 **Directory layout SQANTI-reads expects.** Under the `--sqanti_dirs` folder, each sample's SQANTI3-QC output must live in a sub-directory named exactly as its `file_acc`, and the files inside must be prefixed with that sample's `sampleID`. For the first design row (`wtc11_PBcDNA` / `ENCFF003QZT`):
@@ -66,7 +66,7 @@ python sqanti3_reads.py --design design.csv --refGTF hg38.ensGene.gtf --sqanti_d
 In the _simple_ mode, SQANTI-reads takes as (minimum) input a design CSV file with a column **sampleID** that includes the names of the samples (as we want them to be represented in the output), and a column **file_acc** with the name of the FASTQ, BAM/SAM or GTF/GFF files. It also requires the reference genome fasta, and reference annotation gtf.
 
 When running in _simple_ mode, it will call SQANTI3-QC pipeline sequentially for each sample to:  
-- If FASTQ files were inputted, call SQANTI3-QC and first map using minimap2 (by default, but can be changed to uLTRA), and second transform to GTF for isoform classification.  
+- If FASTQ files (plain or gzipped) or unaligned BAM files (such as PacBio FL BAMs, without `@SQ` header lines) were inputted, call SQANTI3-QC and first map using minimap2 (by default, but can be changed to uLTRA), and second transform to GTF for isoform classification.  
 - If BAM/SAM files with the reads already aligned to the genome were inputted, call SQANTI3-QC with them instead of mapping (see [BAM/SAM input](Running-SQANTI3-Quality-Control.md)). If a sample has both a BAM/SAM and a FASTQ file, the BAM/SAM is used. The strand of each read is taken as set by `--strand_source` (default `tag`: the `ts` tag of minimap2 `-ax splice`).
 - If GTF files were inputted, it will call SQANTI3-QC directly for isoform classification.  
   
@@ -87,7 +87,7 @@ Example run:
 python sqanti3_reads.py --design design.csv --refGTF hg38.ensGene.gtf --refFasta hg38.fa
 ```
 
-Fastq files are named {file_acc}\*.fastq (e.g. ENCFF003QZT_PB.fastq), BAM/SAM files {file_acc}\*.bam or {file_acc}\*.sam, and they are stored in the current directory (or in `--raw_data_dir`).
+Fastq files are named {file_acc}\*.fastq, {file_acc}\*.fq or the same with `.gz` (e.g. ENCFF003QZT_PB.fastq.gz), BAM/SAM files {file_acc}\*.bam or {file_acc}\*.sam, and they are stored in the current directory (or in `--raw_data_dir`).
 
 As in _fast_ mode, you can add extra design columns (e.g. `platform`, `age`) and pass `--factor <column>` to facet the plots, and `--report {pdf,html,both}` to choose the report format.
 
