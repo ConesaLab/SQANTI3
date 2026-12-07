@@ -1,8 +1,11 @@
 #!/usr/bin/env python
 import argparse
 import subprocess, os, sys, fnmatch
+import numpy as np
 import pandas as pd
 import hashlib
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 # SQANTI_Reads: Structural and Quality Annotation of Novel Transcripts in reads
 # Author: Carolina Monzo
@@ -46,6 +49,9 @@ sqantiqcPath = os.path.join(os.path.dirname(os.path.realpath(__file__)))
 
 # Extensions of the read files of a sample: FASTQ, plain or gzipped
 FASTQ_EXTENSIONS = (".fastq", ".fastq.gz", ".fq", ".fq.gz")
+# Structural categories that SQANTI3-QC names novelGene_N, one name per read, and that
+# SQANTI-reads groups into novel genes by exon overlap across the samples
+NOVEL_GENE_CATEGORIES = ("intergenic", "genic_intron")
 
 
 def _run_parallel(func, items, jobs):
@@ -419,87 +425,194 @@ def get_method_runSQANTI3(args, df):
             if built_index is not None:
                 os.remove(built_index)
 
+def novel_gene_loci(novel_df: pd.DataFrame) -> pd.Series:
+    """Group the novel reads of all the samples into novel genes by exon overlap.
+
+    Two reads belong to the same novel gene when an exon of one overlaps an exon of the other
+    by at least 1 bp on the same chromosome and strand, directly or through other reads. Each
+    gene is named after the outermost bounds of its exons (1-based, as in the GTF), so the same
+    gene has the same name in every sample of the run.
+
+    :param novel_df: one row per novel read, with columns chr, strand, start (0-based, as in
+        the classification), end and jxn_string (junction chain; NaN for monoexons)
+    :return: novel gene name of each read, with the index of novel_df
+    """
+    # Exons of each read: its span split by the introns of its junction chain. Chromosome
+    # names may contain '_', so the introns are the numbers after the strand token.
+    exon_rows = []
+    for pos, (start, end, jxn) in enumerate(zip(novel_df["start"], novel_df["end"],
+                                                novel_df["jxn_string"])):
+        bounds = [int(start) + 1]
+        if isinstance(jxn, str):
+            tokens = jxn.split("_")
+            strand_pos = max(i for i, token in enumerate(tokens) if token in ("+", "-", "."))
+            for i, token in enumerate(tokens[strand_pos + 1:]):
+                bounds.append(int(token) - 1 if i % 2 == 0 else int(token) + 1)
+        bounds.append(int(end))
+        exon_rows += [(pos, bounds[i], bounds[i + 1]) for i in range(0, len(bounds), 2)]
+    exons = pd.DataFrame(exon_rows, columns=["read", "start", "end"], dtype="int64")
+    exons["chr"] = novel_df["chr"].to_numpy()[exons["read"].to_numpy()]
+    exons["strand"] = novel_df["strand"].to_numpy()[exons["read"].to_numpy()]
+    exons = exons.sort_values(["chr", "strand", "start"], kind="stable")
+
+    # An exon opens a new exon cluster when it starts after every earlier exon of its
+    # chromosome and strand has ended. Reads that share an exon cluster, and clusters that
+    # share a read, are one gene: connected components of the read-cluster graph.
+    result = pd.Series(index=novel_df.index, dtype=object)
+    if len(novel_df) > 0:
+        keys = [exons["chr"], exons["strand"]]
+        prev_end = exons.groupby(keys)["end"].cummax().groupby(keys).shift()
+        exons["cluster"] = (prev_end.isna() | (exons["start"] > prev_end)).cumsum() - 1
+        n_reads = len(novel_df)
+        n_nodes = n_reads + int(exons["cluster"].max()) + 1
+        graph = coo_matrix((np.ones(len(exons)),
+                            (exons["read"].to_numpy(), n_reads + exons["cluster"].to_numpy())),
+                           shape=(n_nodes, n_nodes))
+        labels = connected_components(graph, directed=False)[1][:n_reads]
+        exons["gene"] = labels[exons["read"].to_numpy()]
+        genes = exons.groupby("gene").agg(chr=("chr", "first"), strand=("strand", "first"),
+                                          start=("start", "min"), end=("end", "max"))
+        names = ("novelGene_" + genes["chr"] + "_" + genes["strand"] + "_"
+                 + genes["start"].astype(str) + "_" + genes["end"].astype(str))
+        result = pd.Series(names.reindex(labels).to_numpy(), index=novel_df.index,
+                           dtype=object)
+
+    return result
+
+def _ujc_paths(args, row):
+    """Input and output path prefixes of a sample for the UJC step.
+
+    :param args: SQANTI-reads arguments
+    :param row: design row of the sample
+    :return: (prefix of the SQANTI3-QC outputs, prefix of the SQANTI-reads outputs)
+    """
+    file_acc = row['file_acc']
+    sampleID = row['sampleID']
+
+    # Check if we processed this sample just now (in get_method_runSQANTI3)
+    # If so, the output is already in args.OUTPUT.
+    # If not (fast mode), the output is in args.dir.
+    possible_input_path_new = os.path.join(args.OUTPUT, file_acc, sampleID)
+
+    # We check for the classification file to confirm presence
+    if os.path.exists(f"{possible_input_path_new}_classification.txt"):
+         inputPathPrefix = possible_input_path_new
+    elif args.sqanti_dirs and os.path.exists(os.path.join(args.sqanti_dirs, file_acc, f"{sampleID}_classification.txt")):
+         inputPathPrefix = os.path.join(args.sqanti_dirs, file_acc, sampleID)
+    else:
+         reads_logger.error(f"Could not find SQANTI3 output for sample {sampleID} in {args.OUTPUT} or {args.sqanti_dirs}")
+         sys.exit(-1)
+
+    # Output: Always args.OUTPUT (where we write modified files)
+    outputPathPrefix = os.path.join(args.OUTPUT, file_acc, sampleID)
+
+    # Create output directory if it doesn't exist
+    os.makedirs(os.path.dirname(outputPathPrefix), exist_ok=True)
+
+    return inputPathPrefix, outputPathPrefix
+
+def _build_ujc_chains(inputPathPrefix, outputPathPrefix):
+    """Write the junction chain of every multi-exon transcript of a sample to its
+    tmp_UJC.txt file, in a single streaming awk pass over the corrected GTF.
+
+    :param inputPathPrefix: prefix of the SQANTI3-QC outputs of the sample
+    :param outputPathPrefix: prefix of the SQANTI-reads outputs of the sample
+    """
+    # Build every multi-exon transcript's junction chain directly from the
+    # corrected GTF in a single streaming awk pass (see _UJC_AWK above). This
+    # replaces the gffread -> gtftools -> bedtools pipeline whose gffread step
+    # alone took ~11 h on a 6 GB GTF and whose gtftools step took ~75 min/sample.
+    # Nothing downstream reads the (previously gffread-rewritten) corrected GTF —
+    # only the classification and junction files are loaded — so it is no longer
+    # copied or rewritten.
+    input_gtf = f"{inputPathPrefix}_corrected.gtf"
+    if not os.path.exists(input_gtf):
+        reads_logger.error(f"Input GTF not found: {input_gtf}")
+        sys.exit(-1)
+
+    # Invoke awk WITHOUT a shell: the program and the GTF path are passed as argv
+    # elements and stdout is redirected through a Python file handle, so a sample
+    # path containing spaces/quotes/other shell metacharacters cannot break the
+    # command or inject anything. LC_ALL=C (via env, not a shell prefix) keeps
+    # gawk's byte ops (index/substr) out of slow multibyte-locale paths; the awk is
+    # otherwise I/O-bound on the GTF read.
+    ujc_txt = f"{outputPathPrefix}tmp_UJC.txt"
+    _awk_env = {**os.environ, "LC_ALL": "C"}
+    try:
+        with open(ujc_txt, "w") as _ujc_out:
+            subprocess.check_call(["awk", _UJC_AWK, input_gtf],
+                                  stdout=_ujc_out, env=_awk_env)
+    except subprocess.CalledProcessError:
+        reads_logger.error(f"ERROR building UJC chains (awk) from {input_gtf}")
+        sys.exit(-1)
+
+def _read_ujc_chains(inputPathPrefix, outputPathPrefix):
+    """Classification of a sample joined with the junction chains of its transcripts.
+
+    :param inputPathPrefix: prefix of the SQANTI3-QC outputs of the sample
+    :param outputPathPrefix: prefix of the SQANTI-reads outputs of the sample
+    :return: DataFrame in the row order of the classification, with columns isoform, chr,
+        start, end, strand, structural_category, associated_transcript and jxn_string
+        (NaN for monoexons)
+    """
+    ## Pandas merge to the left
+    input_classfile = f"{inputPathPrefix}_classification.txt"
+    if not os.path.exists(input_classfile):
+         reads_logger.error(f"Input classification file not found: {input_classfile}")
+         sys.exit(-1)
+
+    # Classification columns: 0=isoform, 1=chrom, 2=start, 3=end, 4=strand,
+    # 7=structural_category, 11=associated_transcript. (Earlier code mislabeled
+    # col 2=start as "strand" and col 7=structural_category as "associated_transcript",
+    # which corrupted the monoexon UJC — every monoexon got a unique, unshareable hash.)
+    clas_df = pd.read_csv(input_classfile, sep = "\t", usecols = [0, 1, 2, 3, 4, 7, 11], dtype = "str")
+    clas_df.columns = ["isoform", "chr", "start", "end", "strand", "structural_category", "associated_transcript"]
+    ujc_df = pd.read_csv(f"{outputPathPrefix}tmp_UJC.txt", sep = "\t", names = ["isoform", "jxn_string"], dtype = "str")
+
+    merged_df = pd.merge(clas_df, ujc_df, on = "isoform", how = "left")
+
+    return merged_df
+
 def make_UJC_hash(args, df):
 
     # Per-sample UJC hashing (single awk pass over the corrected GTF + pandas). Each sample
     # writes only into its own output dir, so samples are independent and run in
     # parallel when --jobs>1 (thread pool: the work is subprocess/I/O dominated).
-    def _one(row):
-        file_acc = row['file_acc']
-        sampleID = row['sampleID']
-        
-        # Check if we processed this sample just now (in get_method_runSQANTI3)
-        # If so, the output is already in args.OUTPUT.
-        # If not (fast mode), the output is in args.dir.
-        possible_input_path_new = os.path.join(args.OUTPUT, file_acc, sampleID)
-        
-        # We check for the classification file to confirm presence
-        if os.path.exists(f"{possible_input_path_new}_classification.txt"):
-             inputPathPrefix = possible_input_path_new
-        elif args.sqanti_dirs and os.path.exists(os.path.join(args.sqanti_dirs, file_acc, f"{sampleID}_classification.txt")):
-             inputPathPrefix = os.path.join(args.sqanti_dirs, file_acc, sampleID)
-        else:
-             reads_logger.error(f"Could not find SQANTI3 output for sample {sampleID} in {args.OUTPUT} or {args.sqanti_dirs}")
-             sys.exit(-1)
-        
-        # Output: Always args.OUTPUT (where we write modified files)
-        outputPathPrefix = os.path.join(args.OUTPUT, file_acc, sampleID)
-        
-        # Create output directory if it doesn't exist
-        os.makedirs(os.path.dirname(outputPathPrefix), exist_ok=True)
+    # The novel reads of all the samples are grouped into novel genes in between, so that
+    # a novel gene gets the same name in every sample.
+    jobs = thread_jobs(args)
+    rows = [row for _, row in df.iterrows()]
+    novel_reads = {}
 
+    def _collect_novel(row):
+        inputPathPrefix, outputPathPrefix = _ujc_paths(args, row)
         reads_logger.info("**** Calculating UJCs...")
-                
-        # Build every multi-exon transcript's junction chain directly from the
-        # corrected GTF in a single streaming awk pass (see _UJC_AWK above). This
-        # replaces the gffread -> gtftools -> bedtools pipeline whose gffread step
-        # alone took ~11 h on a 6 GB GTF and whose gtftools step took ~75 min/sample.
-        # Nothing downstream reads the (previously gffread-rewritten) corrected GTF —
-        # only the classification and junction files are loaded — so it is no longer
-        # copied or rewritten.
-        input_gtf = f"{inputPathPrefix}_corrected.gtf"
-        if not os.path.exists(input_gtf):
-            reads_logger.error(f"Input GTF not found: {input_gtf}")
-            sys.exit(-1)
+        _build_ujc_chains(inputPathPrefix, outputPathPrefix)
+        merged_df = _read_ujc_chains(inputPathPrefix, outputPathPrefix)
+        novel = merged_df.loc[merged_df["structural_category"].isin(NOVEL_GENE_CATEGORIES),
+                              ["isoform", "chr", "strand", "start", "end", "jxn_string"]]
+        novel_reads[row['sampleID']] = novel.assign(sampleID=row['sampleID'])
 
-        # Invoke awk WITHOUT a shell: the program and the GTF path are passed as argv
-        # elements and stdout is redirected through a Python file handle, so a sample
-        # path containing spaces/quotes/other shell metacharacters cannot break the
-        # command or inject anything. LC_ALL=C (via env, not a shell prefix) keeps
-        # gawk's byte ops (index/substr) out of slow multibyte-locale paths; the awk is
-        # otherwise I/O-bound on the GTF read.
-        ujc_txt = f"{outputPathPrefix}tmp_UJC.txt"
-        _awk_env = {**os.environ, "LC_ALL": "C"}
-        try:
-            with open(ujc_txt, "w") as _ujc_out:
-                subprocess.check_call(["awk", _UJC_AWK, input_gtf],
-                                      stdout=_ujc_out, env=_awk_env)
-        except subprocess.CalledProcessError:
-            reads_logger.error(f"ERROR building UJC chains (awk) from {input_gtf}")
-            sys.exit(-1)
+    _run_parallel(_collect_novel, rows, jobs)
+    novel_df = pd.concat([novel_reads[row['sampleID']] for row in rows], ignore_index=True)
+    novel_df["gene"] = novel_gene_loci(novel_df)
+    reads_logger.info(f"Grouped {len(novel_df)} novel reads into "
+                      f"{novel_df['gene'].nunique()} novel genes")
+    novel_genes = {sampleID: dict(zip(sample_df["isoform"], sample_df["gene"]))
+                   for sampleID, sample_df in novel_df.groupby("sampleID")}
 
-        ## Pandas merge to the left
-        input_classfile = f"{inputPathPrefix}_classification.txt"
-        if not os.path.exists(input_classfile):
-             reads_logger.error(f"Input classification file not found: {input_classfile}")
-             sys.exit(-1)
-             
-        # Classification columns: 0=isoform, 1=chrom, 2=start, 3=end, 4=strand,
-        # 7=structural_category, 11=associated_transcript. (Earlier code mislabeled
-        # col 2=start as "strand" and col 7=structural_category as "associated_transcript",
-        # which corrupted the monoexon UJC — every monoexon got a unique, unshareable hash.)
-        clas_df = pd.read_csv(input_classfile, sep = "\t", usecols = [0, 1, 2, 3, 4, 7, 11], dtype = "str")
-        clas_df.columns = ["isoform", "chr", "start", "end", "strand", "structural_category", "associated_transcript"]
-        ujc_df = pd.read_csv(f"{outputPathPrefix}tmp_UJC.txt", sep = "\t", names = ["isoform", "jxn_string"], dtype = "str")
-
-        merged_df = pd.merge(clas_df, ujc_df, on = "isoform", how = "left")
+    def _one(row):
+        inputPathPrefix, outputPathPrefix = _ujc_paths(args, row)
+        merged_df = _read_ujc_chains(inputPathPrefix, outputPathPrefix)
+        sample_genes = merged_df["isoform"].map(novel_genes.get(row['sampleID'], {}))
 
         # Fill in the UJC key for monoexons (multi-exon isoforms already have a
         # junction-chain jxn_string; monoexons have none). Vectorised over just the
         # monoexon subset instead of a per-row Python apply across every read — on
         # multi-million-read samples that apply dominated the "Calculating UJCs" step.
-        # Output is identical to the old row-wise keying:
-        #  - novel monoexon (no real associated_transcript) -> keyed by genomic span,
+        #  - monoexon of a novel gene -> keyed by the novel gene, so all the monoexonic
+        #    reads of a novel gene are one UJC, shared across samples;
+        #  - other novel monoexon (no real associated_transcript) -> keyed by genomic span,
         #    so distinct loci stay distinct instead of collapsing to one novel UJC;
         #  - annotated monoexon -> keyed by reference transcript, so the same
         #    monoexonic transcript is one shared UJC across samples.
@@ -512,7 +625,10 @@ def make_UJC_hash(args, df):
                          + sub["end"] + "_monoexon_" + sub["structural_category"])
             annot_key = (sub["chr"] + "_" + sub["strand"] + "_monoexon_"
                          + at.fillna("") + "_" + sub["structural_category"])
-            merged_df.loc[mono, "jxn_string"] = novel_key.where(is_novel, annot_key)
+            gene_key = (sub["chr"] + "_" + sub["strand"] + "_monoexon_"
+                        + sample_genes[mono] + "_" + sub["structural_category"])
+            merged_df.loc[mono, "jxn_string"] = (novel_key.where(is_novel, annot_key)
+                                                 .where(sample_genes[mono].isna(), gene_key))
 
         # Hash only the DISTINCT junction strings and broadcast back to every read.
         # Reads that share a UJC (the common case) collapse to a single sha256 call
@@ -525,6 +641,8 @@ def make_UJC_hash(args, df):
         # the merge preserves the classification's row order, so a positional paste is
         # correct. Dropping the other four columns (incl. the long per-read isoform IDs)
         # avoids writing millions of discarded values to the temp file.
+        input_classfile = f"{inputPathPrefix}_classification.txt"
+        ujc_txt = f"{outputPathPrefix}tmp_UJC.txt"
         temp_txt = f"{outputPathPrefix}_temp.txt"
         out_txt = f"{outputPathPrefix}_reads_classification.txt"
         merged_df[["jxn_string", "jxnHash"]].to_csv(temp_txt, index = False, sep = "\t")
@@ -534,17 +652,26 @@ def make_UJC_hash(args, df):
         # safe. The merge preserved row order, so line i of the temp file lines up with
         # line i of the classification (headers included). Lines are split on \n only
         # and \r is stripped, matching the old `cat | tr -d '\r'` + `paste` pipeline.
+        # The associated_gene of a novel read (one novelGene_N per read in SQANTI3-QC)
+        # is replaced by the novel gene it belongs to.
+        genes = [None] + [g if isinstance(g, str) else None for g in sample_genes]
         with open(input_classfile, "r", newline = "\n") as _cf, \
              open(temp_txt, "r", newline = "\n") as _tf, \
              open(out_txt, "w", newline = "\n") as _of:
-            for _cl, _tl in zip(_cf, _tf):
-                _of.write(_cl.replace("\r", "").rstrip("\n") + "\t"
-                          + _tl.replace("\r", "").rstrip("\n") + "\n")
+            for i, (_cl, _tl) in enumerate(zip(_cf, _tf)):
+                _cl = _cl.replace("\r", "").rstrip("\n")
+                if i == 0:
+                    gene_col = _cl.split("\t").index("associated_gene")
+                elif genes[i] is not None:
+                    fields = _cl.split("\t")
+                    fields[gene_col] = genes[i]
+                    _cl = "\t".join(fields)
+                _of.write(_cl + "\t" + _tl.replace("\r", "").rstrip("\n") + "\n")
 
         os.remove(ujc_txt)
         os.remove(temp_txt)
 
-    _run_parallel(_one, [row for _, row in df.iterrows()], thread_jobs(args))
+    _run_parallel(_one, rows, jobs)
 
 def main():
     global utilitiesPath

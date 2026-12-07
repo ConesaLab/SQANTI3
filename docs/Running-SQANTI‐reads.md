@@ -258,8 +258,10 @@ The following output files are generated after running it:
 ### Modified input files
 
 New reads_classification.txt files will be generated, including all columns from the original files plus two additional columns:
-- jxn_string: includes the unique junction chain string as ```chromosome_strand_junction1_junction2_junctionN```. Monoexons are coded as ```chromosome_strand_monoexon_readID```.
+- jxn_string: includes the unique junction chain string as ```chromosome_strand_junction1_junction2_junctionN```. Monoexons matching a reference transcript are coded as ```chromosome_strand_monoexon_transcript_category```, monoexons of a novel gene as ```chromosome_strand_monoexon_gene_category```, and other novel monoexons by their span, ```chromosome_strand_start_end_monoexon_category```.
 - jxnHash: includes the hashing of the jxn_string for easier work in next steps.
+
+SQANTI3 names every intergenic or genic_intron read as its own novel gene (`novelGene_N`). In the reads_classification files, these reads are instead grouped into novel genes: two reads belong to the same gene when their exons overlap by at least 1 bp on the same chromosome and strand, directly or through other reads, pooling the reads of all the samples. The `associated_gene` of these reads becomes ```novelGene_chromosome_strand_start_end```, the outermost exon bounds of the gene, so the same novel gene has the same name in every sample and all its monoexonic reads are one UJC. The names depend on the samples of the run.
 
 The design file will be modified to include all initial columns (e.g. sampleID, file_acc, platform, age, sex) and two additional columns:
 
