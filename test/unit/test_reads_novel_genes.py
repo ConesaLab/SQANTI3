@@ -136,6 +136,9 @@ class TestMakeUjcHash:
             _novel("m1", 1, [(1000, 1500)]),
             _novel("m2", 2, [(1450, 1700)]),
             _novel("x1", 3, [(1650, 1800), (2500, 2600)]),
+            {"isoform": "as1", "chrom": "chr1", "strand": "-",
+             "category": "antisense", "gene": "novelGene_GENE1_AS",
+             "transcript": "novel", "exons": [(1000, 1500)]},
         ])
         _write_sample(out_dir, "S2", [_novel("m3", 1, [(1100, 1300)])])
         design = pd.DataFrame({"sampleID": ["S1", "S2"],
@@ -158,5 +161,8 @@ class TestMakeUjcHash:
         assert s1.loc["x1", "jxn_string"] == "chr1_+_1801_2499"
         assert s1.loc["fsm", "associated_gene"] == "GENE1"
         assert s1.loc["fsm", "jxn_string"] == "chr1_+_201_299"
+        # Antisense reads already have a stable name and keep their span key
+        assert s1.loc["as1", "associated_gene"] == "novelGene_GENE1_AS"
+        assert s1.loc["as1", "jxn_string"] == "chr1_-_999_1500_monoexon_antisense"
         assert not any(name.endswith("tmp_UJC.txt")
                        for name in os.listdir(os.path.join(out_dir, "S1")))
