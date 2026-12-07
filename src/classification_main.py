@@ -1,11 +1,9 @@
-from csv import DictWriter
-
 from src.classification_steps import (
     assign_genomic_coordinates, classify_isoform, 
     detect_nmd, fill_cds_info, find_polya_motif_info,
     process_cage_peak_info, process_polya_peak_info
 ) # type: ignore
-from src.qc_output import write_junction_info
+from src.qc_output import JunctionWriter, write_junction_info
 from src.utils import alphanum_key
 from src.module_logging import qc_logger
 
@@ -23,7 +21,7 @@ def isoform_classification_pipeline(
     accepted_canonical_sites = list(sites.split(","))
     # Creates a temporary file to write the junction results
     handle_junc = open(outputJuncPath+"_tmp", "w")
-    fout_junc = DictWriter(handle_junc, fieldnames=fields_junc_cur, delimiter='\t')
+    fout_junc = JunctionWriter(handle_junc, fieldnames=fields_junc_cur, delimiter='\t')
     fout_junc.writeheader()
 
     isoforms_info = {}

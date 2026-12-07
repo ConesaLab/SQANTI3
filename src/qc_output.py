@@ -179,6 +179,24 @@ def write_isoform_hits(isoform_hits_name,data_list):
         tsv_writer.writerow(data_list)
 
 
+class JunctionWriter(object):
+    """
+    Writes junction rows (dicts) in the column order of fieldnames, as csv.DictWriter does
+    (missing keys as empty fields), without its per-row check for unknown keys: the junction
+    file has one row per junction of every query, and that check was a noticeable share of
+    the time spent writing it.
+    """
+    def __init__(self, handle, fieldnames, delimiter='\t'):
+        self.fieldnames = list(fieldnames)
+        self.writer = writer(handle, delimiter=delimiter)
+
+    def writeheader(self):
+        self.writer.writerow(self.fieldnames)
+
+    def writerow(self, row):
+        self.writer.writerow([row.get(name, '') for name in self.fieldnames])
+
+
 def write_junction_info(trec, junctions_by_chr, accepted_canonical_sites, indelInfo, genome_dict,
                         fout, covInf=None, covNames=None, phyloP_reader=None):
     """
@@ -187,7 +205,7 @@ def write_junction_info(trec, junctions_by_chr, accepted_canonical_sites, indelI
     :param accepted_canonical_sites: list of accepted canonical splice sites
     :param indelInfo: indels near junction information, dict of pbid --> list of junctions near indel (in Interval format)
     :param genome_dict: genome fasta dict
-    :param fout: DictWriter handle
+    :param fout: JunctionWriter (or csv.DictWriter) handle
     :param covInf: (optional) junction coverage information, dict of (chrom,strand) -> (0-based start,1-based end) -> dict of {sample -> (unique, multi) read count}
     :param covNames: (optional) list of sample names for the junction coverage information
     :param phyloP_reader: (optional) dict of (chrom,0-based coord) --> phyloP score
