@@ -31,6 +31,18 @@ The code contains several parts:
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, cache = FALSE, warning = FALSE, results = 'asis', echo=FALSE)
 
+# Print each interactive plot as a block of its own. SQANTI3_report.R
+# keeps the plot HTML out of pandoc (htmltools.preserve.raw = FALSE), and
+# without blank lines around it pandoc would merge consecutive plots and
+# the next heading into one paragraph.
+knitr::opts_chunk$set(render = function(x, ...) {
+  out <- knitr::knit_print(x, ...)
+  if (inherits(x, "htmlwidget")) {
+    out[] <- paste0("\n\n", out, "\n\n")
+  }
+  out
+})
+
 has_data <- function(df) {
   if (!is.null(df) && length(df) > 0 && is.data.frame(df) && nrow(df) > 0) {
     return(TRUE)
