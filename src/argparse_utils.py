@@ -290,6 +290,18 @@ def qc_args_validation(args):
     # FL count file check
     if args.fl_count is not None:
         valid_abundance_file(args.fl_count,qc_logger)
+    # Classification only: the steps that need the junctions file, the corrected FASTA or a report
+    if args.classification_only:
+        incompatible = [option for option, value in (("--include_ORF", args.include_ORF),
+                                                     ("--isoAnnotLite", args.isoAnnotLite),
+                                                     ("--tusco", args.tusco))
+                        if value]
+        if incompatible:
+            qc_logger.error(f"--classification_only cannot be used with {', '.join(incompatible)}.")
+            sys.exit(1)
+        if args.report != 'skip':
+            qc_logger.info("--classification_only: the report is skipped.")
+            args.report = 'skip'
     # Output prefix checks
     if args.output is None:
         args.output = os.path.splitext(os.path.basename(args.isoforms))[0]

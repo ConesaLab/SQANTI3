@@ -10,7 +10,7 @@ from src.classification_steps import (
 ) # type: ignore
 from src.parsers import genepred_chromosome_offsets, isoforms_of_chromosome
 from src.qc_computations import isoforms_junctions, ratio_TSS_dict_reading
-from src.qc_output import JunctionWriter, spill_isoforms, write_junction_info
+from src.qc_output import JunctionRows, JunctionWriter, spill_isoforms, write_junction_info
 from src.utils import alphanum_key
 from src.module_logging import qc_logger
 
@@ -19,7 +19,7 @@ def isoform_classification_pipeline(
         sites,window,is_fusion, corrgenPred, reference, genome_dict, indelsJunc, indelsTotal, cdsDict,
         outputJuncPath, fusion_components,isoform_hits_name,SJcovNames,
         SJcovInfo, fields_junc_cur,ratio_TSS_dict, cage_peak_obj, polya_peak_obj,
-        polyA_motif_list, phyloP_reader, spill_dir
+        polyA_motif_list, phyloP_reader, spill_dir, write_junctions=True
         ):
     """
     Classify the query isoforms one chromosome at a time: only the queries and the reference
@@ -32,6 +32,8 @@ def isoform_classification_pipeline(
     :param reference: CachedReference or InMemoryReference (parsers.reference_by_chromosome)
     :param indelsTotal: dict of isoform -> number of indels, or None without alignment
     :param spill_dir: folder for the files of classified isoforms
+    :param write_junctions: write the junction table; if False (--classification_only), the
+                            junctions of each isoform are only summarised into its columns
     :return: dict with 'groups' (files of classified isoforms, in output order),
              'junction_ranges' (chromosome -> byte ranges of its rows in the junction table)
              and 'n_isoforms'
@@ -41,9 +43,11 @@ def isoform_classification_pipeline(
 
     accepted_canonical_sites = list(sites.split(","))
     # Creates a temporary file to write the junction results
-    handle_junc = open(outputJuncPath+"_tmp", "w")
-    fout_junc = JunctionWriter(handle_junc, fieldnames=fields_junc_cur, delimiter='\t')
-    fout_junc.writeheader()
+    handle_junc = None
+    if write_junctions:
+        handle_junc = open(outputJuncPath+"_tmp", "w")
+        fout_junc = JunctionWriter(handle_junc, fieldnames=fields_junc_cur, delimiter='\t')
+        fout_junc.writeheader()
     if ratio_TSS_dict is not None:
         qc_logger.info('**** Adding TSS ratio data.')
 
@@ -62,14 +66,19 @@ def isoform_classification_pipeline(
         refs_1exon_by_chr, refs_exons_by_chr, junctions_by_chr, \
             junctions_by_gene, start_ends_by_gene = reference.load(chrom)
         group = group_of[chrom]
-        junctions_start = handle_junc.tell()
+        junctions_start = handle_junc.tell() if write_junctions else 0
         for rec in records:
             # Find best reference hit
             isoform_hit = classify_isoform(rec, refs_1exon_by_chr, refs_exons_by_chr, junctions_by_chr,
                                             junctions_by_gene, start_ends_by_gene, genome_dict, isoform_hits_name,window)
-            # write out junction information
+            # write out junction information (or, without a junction table, summarise it now:
+            # the same rows give the same junction columns)
+            if not write_junctions:
+                fout_junc = JunctionRows()
             write_junction_info(rec, junctions_by_chr, accepted_canonical_sites, indelsJunc,
                                 genome_dict, fout_junc, SJcovInfo, SJcovNames, phyloP_reader)
+            if not write_junctions:
+                isoforms_junctions({rec.id: isoform_hit}, fout_junc)
 
             # look at Cage Peak info (if available)
             if cage_peak_obj is not None:
@@ -95,7 +104,7 @@ def isoform_classification_pipeline(
             classified[group][rec.id] = isoform_hit
 
         # tell() flushes the rows of this chromosome, so they can be read back
-        junctions_end = handle_junc.tell()
+        junctions_end = handle_junc.tell() if write_junctions else 0
         if junctions_end > junctions_start:
             junction_ranges[chrom] = [(junctions_start, junctions_end)]
         left_in_group[group] -= 1
@@ -107,7 +116,8 @@ def isoform_classification_pipeline(
             spilled[group] = os.path.join(spill_dir, f"{len(spilled)}.pkl")
             spill_isoforms(isoforms, spilled[group])
             n_isoforms += len(isoforms)
-    handle_junc.close()
+    if write_junctions:
+        handle_junc.close()
 
     result = {'groups': [spilled[group] for group in sorted(spilled)],
               'junction_ranges': junction_ranges, 'n_isoforms': n_isoforms}
@@ -143,15 +153,18 @@ def finish_isoform_group(isoforms, junctions_file, ranges, fields_junc, ratio_TS
             else:
                 isoforms[iso].n_indels = 0
 
-    ## Read junction files and create attributes per id
-    pieces = []
-    with open(junctions_file, 'rb') as handle:
-        for chrom_ranges in ranges:
-            for start, end in chrom_ranges:
-                handle.seek(start)
-                pieces.append(handle.read(end - start))
-    # Universal newlines, as the junction table was read with open() before
-    rows = io.StringIO(b''.join(pieces).decode(), newline=None)
-    result = isoforms_junctions(isoforms, DictReader(rows, fieldnames=fields_junc, delimiter='\t'))
+    ## Read junction files and create attributes per id (without a junction table, the
+    ## classification summarised the junctions of each isoform)
+    result = isoforms
+    if ranges:
+        pieces = []
+        with open(junctions_file, 'rb') as handle:
+            for chrom_ranges in ranges:
+                for start, end in chrom_ranges:
+                    handle.seek(start)
+                    pieces.append(handle.read(end - start))
+        # Universal newlines, as the junction table was read with open() before
+        rows = io.StringIO(b''.join(pieces).decode(), newline=None)
+        result = isoforms_junctions(isoforms, DictReader(rows, fieldnames=fields_junc, delimiter='\t'))
 
     return result

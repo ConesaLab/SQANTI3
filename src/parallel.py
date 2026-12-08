@@ -15,7 +15,7 @@ from src.qc_pipeline import finalize_isoforms, run
 from src.parsers import read_genome, reference_by_chromosome
 from src.helpers import (
     align_isoforms, use_aligned_isoforms, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, 
-    get_supplementary_name, get_unmapped_name, get_corr_bam_name, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
+    get_supplementary_name, get_unmapped_name, get_corr_bam_name, needs_corrected_fasta, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
 from src.qc_output import cleanup, generate_report, generate_tusco_report
 from src.module_logging import qc_logger
 
@@ -484,9 +484,14 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
         isoform_hits = open(get_isoform_hits_name(args.dir, args.output)+'_tmp', 'w')
     if args.include_ORF:
         f_faa = open(corrORF, 'w')
-    f_fasta = open(corrFASTA, 'w')
+    # With --classification_only, the chunks write no junction table and, unless Kallisto
+    # needs it, no corrected FASTA
+    write_fasta = needs_corrected_fasta(args)
+    if write_fasta:
+        f_fasta = open(corrFASTA, 'w')
     f_gtf = open(corrGTF, 'w')
-    f_junc_temp = open(outputJuncPath+"_tmp", "w")
+    if not args.classification_only:
+        f_junc_temp = open(outputJuncPath+"_tmp", "w")
 
     # Files of the isoforms classified by each chunk, read one chromosome at a time
     spilled_groups = []
@@ -499,13 +504,15 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
         if args.include_ORF:
             with open(_orf) as h: f_faa.write(h.read())
         with open(_gtf) as h: f_gtf.write(h.read())
-        with open(_fasta) as h: f_fasta.write(h.read())
-        with open(f"{_junc}_tmp") as h:
-            if i == 0:
-                f_junc_temp.write(h.readline())
-            else:
-                h.readline()
-            f_junc_temp.write(h.read())
+        if write_fasta:
+            with open(_fasta) as h: f_fasta.write(h.read())
+        if not args.classification_only:
+            with open(f"{_junc}_tmp") as h:
+                if i == 0:
+                    f_junc_temp.write(h.readline())
+                else:
+                    h.readline()
+                f_junc_temp.write(h.read())
 
         if args.isoform_hits:
             _iso_hits = f"{get_isoform_hits_name(split_d, args.output)}_tmp"
@@ -530,9 +537,11 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
 
             # Now move the directory.
             shutil.move(src_dir, dst_dir)
-    f_fasta.close()
+    if write_fasta:
+        f_fasta.close()
     f_gtf.close()
-    f_junc_temp.close()
+    if not args.classification_only:
+        f_junc_temp.close()
 
     if args.fasta or args.aligned:
         combine_alignment_outputs(args, split_dirs)
