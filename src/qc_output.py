@@ -12,7 +12,7 @@ from src.commands import (
 
 )
 from src.config import utilitiesPath
-from src.helpers import get_isoform_hits_name, get_omitted_name
+from src.helpers import NOVEL_GENE_CATEGORIES, get_isoform_hits_name, get_omitted_name
 from src.module_logging import qc_logger
 from src.utils import find_closest_in_list
 
@@ -126,10 +126,83 @@ def cleanup(outputClassPath, outputJuncPath):
 
     
 def save_isoforms_info(isoforms_info,junctions_header, outdir, prefix):
+    """
+    Save, for the run that combines the chunks, where the isoforms classified in this chunk
+    were written (isoforms_info: what isoform_classification_pipeline returns) and the header
+    of its junction table.
+    """
     qc_logger.info("Saving isoforms_info object to file.")
     with open(os.path.join(outdir, f"{prefix}.isoforms_info.pkl"), 'wb') as h:
         pickle.dump(isoforms_info, h)
         pickle.dump(junctions_header, h)
+
+
+def spill_isoforms(isoforms_info: dict, path: str) -> None:
+    """
+    Write classified isoforms to a temporary file, after a summary of them (id, gene name or
+    None for the isoforms that get a novel gene, structural category) that read_spilled_summary
+    reads alone, to make the per-gene totals without loading the isoforms.
+
+    :param isoforms_info: dict of isoform -> myQueryTranscripts
+    :param path: file to write
+    """
+    summary = [(iso, None if hit.structural_category in NOVEL_GENE_CATEGORIES else hit.geneName(),
+                hit.structural_category) for iso, hit in isoforms_info.items()]
+    with open(path, 'wb') as h:
+        pickle.dump(summary, h, protocol=pickle.HIGHEST_PROTOCOL)
+        pickle.dump(isoforms_info, h, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def read_spilled_summary(path: str) -> list[tuple[str, str | None, str]]:
+    """
+    The summary written first by spill_isoforms.
+
+    :param path: file written by spill_isoforms
+    :return: list of (isoform, gene name or None, structural category), in file order
+    """
+    with open(path, 'rb') as h:
+        result = pickle.load(h)
+
+    return result
+
+
+def read_spilled_isoforms(path: str) -> dict:
+    """
+    The isoforms written by spill_isoforms.
+
+    :param path: file written by spill_isoforms
+    :return: dict of isoform -> myQueryTranscripts, in file order
+    """
+    with open(path, 'rb') as h:
+        pickle.load(h)
+        result = pickle.load(h)
+
+    return result
+
+
+class IsoformOutputInfo(object):
+    """
+    What write_collapsed_GFF_with_CDS and write_isoform_hits read of an isoform, kept once the
+    rest of it has been written to the classification.
+    """
+    __slots__ = ('gene', 'coding', 'CDS_genomic_start', 'CDS_genomic_end', 'transcripts')
+
+    def __init__(self, isoform_hit, keep_transcripts: bool = True) -> None:
+        """
+        :param isoform_hit: myQueryTranscripts with its final gene names
+        :param keep_transcripts: whether to keep its reference transcripts (isoform hits)
+        """
+        self.gene = isoform_hit.geneName()
+        self.coding = isoform_hit.coding
+        self.CDS_genomic_start = isoform_hit.CDS_genomic_start
+        self.CDS_genomic_end = isoform_hit.CDS_genomic_end
+        self.transcripts = isoform_hit.transcripts if keep_transcripts else None
+
+    def geneName(self) -> str:
+        """Gene name, as myQueryTranscripts.geneName()."""
+        result = self.gene
+
+        return result
 
 def write_collapsed_GFF_with_CDS(isoforms_info, input_gff, output_gff):
     """

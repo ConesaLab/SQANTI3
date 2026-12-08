@@ -11,14 +11,12 @@ from multiprocessing import Process, get_start_method
 from multiprocessing.connection import wait
 
 
-from src.qc_computations import classify_fsm, full_length_quantification, process_rts, isoform_expression_info #type: ignore
-from src.qc_pipeline import run
-from src.parsers import read_genome, reference_parser
+from src.qc_pipeline import finalize_isoforms, run
+from src.parsers import read_genome, reference_by_chromosome
 from src.helpers import (
-    align_isoforms, use_aligned_isoforms, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, rename_novel_genes, 
+    align_isoforms, use_aligned_isoforms, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, 
     get_supplementary_name, get_unmapped_name, get_corr_bam_name, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
-from src.qc_output import (
-    cleanup, generate_report, generate_tusco_report, write_classification_output, write_isoform_hits, write_junction_output, write_omitted_isoforms, write_collapsed_GFF_with_CDS)
+from src.qc_output import cleanup, generate_report, generate_tusco_report
 from src.module_logging import qc_logger
 
 # TODO: Create a special logging for the parallelization, to handle the individual logs of the splits into  their own files
@@ -272,7 +270,9 @@ def run_workers(workers, max_workers, shared_inputs):
 def read_shared_inputs(args):
     """
     Read the genome and parse the reference annotation once for all the chunks.
-    Forked workers share them with this process instead of reading them again.
+    Forked workers share them with this process instead of reading them again
+    (the reference is shared as its cache, read by each worker one chromosome
+    at a time).
     With another start method they would be pickled for every worker, so None
     is returned and each worker reads its own, as before.
     """
@@ -282,9 +282,9 @@ def read_shared_inputs(args):
         # The genePred written by reference_parser is only needed while parsing
         with tempfile.TemporaryDirectory(dir=args.dir) as ref_dir:
             os.makedirs(os.path.join(ref_dir, 'logs'))
-            reference = reference_parser(args.refGTF, ref_dir, args.output,
-                                         list(genome_dict.keys()), args.genename,
-                                         args.isoAnnotLite)
+            reference = reference_by_chromosome(args.refGTF, ref_dir, args.output,
+                                                list(genome_dict.keys()), args.genename,
+                                                args.isoAnnotLite)
     return genome_dict, reference
 
 def split_input_run(args, outdir, genome_dict=None, reference=None):
@@ -488,7 +488,9 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     f_gtf = open(corrGTF, 'w')
     f_junc_temp = open(outputJuncPath+"_tmp", "w")
 
-    isoforms_info = {}
+    # Files of the isoforms classified by each chunk, read one chromosome at a time
+    spilled_groups = []
+    n_isoforms = 0
     headers = []
     for i,split_d in enumerate(split_dirs):
         _gtf, _, _fasta, _orf , _ = get_corr_filenames(split_d,args.output)
@@ -513,10 +515,12 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
                 else: # skip the header line
                     h.readline()
                 isoform_hits.write(h.read())
-        # Retrieving the isoform object and the junctions header
+        # Retrieving where the chunk wrote its isoforms and the junctions header
         with open(_info, 'rb') as h:
-            isoforms_info.update(pickle.load(h))
+            spilled = pickle.load(h)
             headers.append(pickle.load(h))
+        spilled_groups.append(spilled['groups'])
+        n_isoforms += spilled['n_isoforms']
         if args.include_ORF:
             src_dir = os.path.join(split_d, "TD2")
             dst_dir = os.path.join(args.dir, "TD2", f"TD2_{i}")
@@ -533,29 +537,13 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     if args.fasta or args.aligned:
         combine_alignment_outputs(args, split_dirs)
 
-    # Fix novel genes and classify FSM
-    isoforms_info = rename_novel_genes(isoforms_info, args.novel_gene_prefix)
-    isoforms_info = classify_fsm(isoforms_info)
-    
-    # Process expression data natively across all processed chunks
-    isoforms_info = isoform_expression_info(isoforms_info, args.expression, args.short_reads, args.dir, corrFASTA, args.cpus)
-    ## FL count file
-    if args.fl_count:
-        isoforms_info = full_length_quantification(args.fl_count, isoforms_info, args.counts_design,
-                                                   args.min_expression)
-    isoforms_info,RTS_info = process_rts(isoforms_info,outputJuncPath,args.refFasta,genome_dict)
-
+    # Fix novel genes, classify FSM, expression, FL counts and RT switching across all the
+    # chunks, and write the outputs (the rows of each chromosome are in several chunks, so
+    # the RT-switching junctions are found again from the combined junction table)
     fields_junc_cur = headers[0]
-    if args.include_ORF:
-        write_collapsed_GFF_with_CDS(isoforms_info, corrGTF, corrCDS_GTF_GFF)
-    write_classification_output(isoforms_info, outputClassPath)
-    write_junction_output(outputJuncPath, RTS_info, fields_junc_cur)
-    #write omitted isoforms if requested minimum reference length is more than 0
-    isoforms_info = write_omitted_isoforms(isoforms_info, args.dir, args.output,
-                                            args.min_ref_len, args.is_fusion)
-    #isoform hits to file if requested
+    finalize_isoforms(args, spilled_groups, n_isoforms, None, fields_junc_cur, genome_dict,
+                      corrGTF, corrFASTA, corrCDS_GTF_GFF, outputClassPath, outputJuncPath)
     if args.isoform_hits:
-        write_isoform_hits(args.dir, args.output, isoforms_info)
         isoform_hits.close()
 
     if args.include_ORF:
