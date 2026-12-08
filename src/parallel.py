@@ -454,6 +454,9 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     f_fasta.close()
     f_gtf.close()
     f_junc_temp.close()
+    # Close the combined hits so that write_isoform_hits reads all of them
+    if args.isoform_hits:
+        isoform_hits.close()
 
     if args.fasta:
         combine_alignment_outputs(args, split_dirs)
@@ -473,15 +476,16 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     fields_junc_cur = headers[0]
     if args.include_ORF:
         write_collapsed_GFF_with_CDS(isoforms_info, corrGTF, corrCDS_GTF_GFF)
-    write_classification_output(isoforms_info, outputClassPath)
-    write_junction_output(outputJuncPath, RTS_info, fields_junc_cur)
-    #write omitted isoforms if requested minimum reference length is more than 0
-    isoforms_info = write_omitted_isoforms(isoforms_info, args.dir, args.output,
-                                            args.min_ref_len, args.is_fusion)
-    #isoform hits to file if requested
+    #isoform hits to file if requested, before the omitted isoforms leave
+    #isoforms_info, since every hit needs its isoform
     if args.isoform_hits:
         write_isoform_hits(args.dir, args.output, isoforms_info)
-        isoform_hits.close()
+    #write omitted isoforms if requested minimum reference length is more than 0,
+    #before the classification so that they are left out of it
+    isoforms_info = write_omitted_isoforms(isoforms_info, args.dir, args.output,
+                                            args.min_ref_len, args.is_fusion)
+    write_classification_output(isoforms_info, outputClassPath)
+    write_junction_output(outputJuncPath, RTS_info, fields_junc_cur)
 
     if args.include_ORF:
         f_faa.close()

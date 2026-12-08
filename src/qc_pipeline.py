@@ -160,20 +160,22 @@ def run(args, genome_dict=None, reference=None):
         if args.include_ORF:
             write_collapsed_GFF_with_CDS(isoforms_info, corrGTF, corrCDS_GTF_GFF)
 
+        #isoform hits to file if requested, before the omitted isoforms
+        #leave isoforms_info, since every hit needs its isoform
+        if args.isoform_hits:
+            write_isoform_hits(args.dir, args.output, isoforms_info)
+
+        #write omitted isoforms if requested minimum reference length is more than 0,
+        #before the classification so that they are left out of it
+        isoforms_info = write_omitted_isoforms(isoforms_info, args.dir, args.output, 
+                                            args.min_ref_len, args.is_fusion)
+
         # Write final classification
         write_classification_output(isoforms_info, outputClassPath)
 
         # Now that RTS info is obtained, we can write the final junctions.txt
         write_junction_output(outputJuncPath, RTS_info, fields_junc_cur)
 
-        #write omitted isoforms if requested minimum reference length is more than 0
-        isoforms_info = write_omitted_isoforms(isoforms_info, args.dir, args.output, 
-                                            args.min_ref_len, args.is_fusion)
-        
-        #isoform hits to file if requested
-        if args.isoform_hits:
-            write_isoform_hits(args.dir, args.output, isoforms_info)
-        
         ## Generating report
         if args.report != 'skip':
             # Main SQANTI3 report

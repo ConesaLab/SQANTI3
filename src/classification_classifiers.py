@@ -4,7 +4,7 @@ import bisect
 import itertools
 from collections import defaultdict, namedtuple
 
-from src.qc_output import write_isoform_hits
+from src.qc_output import append_isoform_hit
 from src.utilities.cupcake.tofu.compare_junctions import compare_junctions
 
 from src.module_logging import qc_logger
@@ -131,7 +131,7 @@ def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons
                     if match_type == "exact":
                         subcategory = "multi-exon"
                         if isoform_hits_name:
-                            write_isoform_hits(isoform_hits_name,
+                            append_isoform_hit(isoform_hits_name,
                                               [trec.id, trec.length, trec.exonCount, ref.id, ref.length, 
                                                ref.exonCount,'FSM', diff_tss, diff_tts])
 
@@ -166,7 +166,7 @@ def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons
                     elif match_type == "subset":
                         subcategory = categorize_incomplete_matches(trec, ref)
                         if isoform_hits_name:
-                            write_isoform_hits(isoform_hits_name,
+                            append_isoform_hit(isoform_hits_name,
                                               [trec.id, trec.length, trec.exonCount, ref.id, ref.length, 
                                                ref.exonCount, 'ISM', diff_tss, diff_tts])
                         # assign as a new (ISM) hit if
