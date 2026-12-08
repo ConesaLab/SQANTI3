@@ -1103,7 +1103,8 @@ if (nrow(data.FSM) > 0) {
     alpha21='!is.na(polyA_motif)'
     alpha_labs21="polyA motif found"
   }else{
-    alpha21=NULL
+    # "NULL" (no alpha mapping): parse(text = NULL) would read from stdin
+    alpha21="NULL"
     alpha_labs21=NULL
   }
   
@@ -1183,7 +1184,8 @@ if (nrow(data.FSM) > 0) {
     alpha22tss='within_CAGE_peak'
     alpha_labs22tss="TSS within a CAGE peak"
   }else{
-    alpha22tss=NULL
+    # "NULL" (no alpha mapping): parse(text = NULL) would read from stdin
+    alpha22tss="NULL"
     alpha_labs22tss=NULL
   }
   
