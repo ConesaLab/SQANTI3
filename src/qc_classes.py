@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-import copy
 import os
+from operator import attrgetter
 from Bio.Seq import reverse_complement
 from bx.intervals import Interval, IntervalTree
 from collections import defaultdict
@@ -187,10 +187,17 @@ class genePredRecord(object):
         a = self.exonStarts[i+1]
 
         # Plain strings: this runs for every junction of every query, and building Seq
-        # objects for two-base windows was most of its cost
-        seq = genome_dict[self.chrom].seq
-        seq_d = str(seq[d:d+2])
-        seq_a = str(seq[a-2:a])
+        # objects for two-base windows was most of its cost. The memory-mapped genome
+        # (IndexedGenome) gives the bases as a str directly; a dict of SeqRecord (no .fai
+        # index) is sliced as before
+        fetch = getattr(genome_dict, 'fetch', None)
+        if fetch is not None:
+            seq_d = fetch(self.chrom, slice(d, d+2))
+            seq_a = fetch(self.chrom, slice(a-2, a))
+        else:
+            seq = genome_dict[self.chrom].seq
+            seq_d = str(seq[d:d+2])
+            seq_a = str(seq[a-2:a])
 
         if self.strand == '+':
             return (seq_d+seq_a).upper()
@@ -412,7 +419,11 @@ class myQueryTranscripts:
         reference gene compared with each query made them a large share of the
         classification time.
         """
-        new = copy.copy(self)
+        # Field by field: copy.copy of a slotted object goes through copyreg and its
+        # generic slot handling, about 60 % slower
+        new = object.__new__(type(self))
+        for name, value in zip(self.__slots__, _query_field_values(self)):
+            setattr(new, name, value)
         new.associated_gene = list(self.associated_gene)
         new.associated_transcript = list(self.associated_transcript)
         new.FL_dict = dict(self.FL_dict)
@@ -463,7 +474,10 @@ class myQueryTranscripts:
             if attr in base:
                 del base[attr]
         return base
-    
+
+# Values of every field of a myQueryTranscripts, in the order of its __slots__
+_query_field_values = attrgetter(*myQueryTranscripts.__slots__)
+
 @dataclass
 class myQueryProteins:
     cds_start: int

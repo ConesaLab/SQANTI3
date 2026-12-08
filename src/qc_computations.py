@@ -194,27 +194,29 @@ def isoforms_junctions(isoforms_info, reader):
 
     sj_covs_by_isoform = defaultdict(lambda: [])  # pbid --> list of total_cov for each junction so we can calculate SD later
     for r in reader:
+        # The object of the isoform is looked up once per junction row
+        info = isoforms_info[r['isoform']]
         # only need to do assignment if:
         # (1) the .canonical field is still "NA"
         # (2) the junction is non-canonical
-        assert r['canonical'] in ('canonical', 'non_canonical')
-        if (isoforms_info[r['isoform']].all_canonical is None) or \
-            (r['canonical'] == 'non_canonical'):
-            isoforms_info[r['isoform']].all_canonical = r['canonical']
+        canonical = r['canonical']
+        assert canonical in ('canonical', 'non_canonical')
+        if (info.all_canonical is None) or (canonical == 'non_canonical'):
+            info.all_canonical = canonical
 
-        if (isoforms_info[r['isoform']].bite is None) or (r['bite_junction'] == 'TRUE'):
-            isoforms_info[r['isoform']].bite = r['bite_junction']
+        bite = r['bite_junction']
+        if (info.bite is None) or (bite == 'TRUE'):
+            info.bite = bite
 
         # junction coordinates are the 1-based first and last intronic bases
         intron_length = int(r['genomic_end_coord']) - int(r['genomic_start_coord']) + 1
-        if (isoforms_info[r['isoform']].min_intron_length is None) or \
-            (isoforms_info[r['isoform']].min_intron_length > intron_length):
-            isoforms_info[r['isoform']].min_intron_length = intron_length
+        if (info.min_intron_length is None) or (info.min_intron_length > intron_length):
+            info.min_intron_length = intron_length
 
         if r['indel_near_junct'] == 'TRUE':
-            if isoforms_info[r['isoform']].n_indels_junc is None:
-                isoforms_info[r['isoform']].n_indels_junc = 0
-            isoforms_info[r['isoform']].n_indels_junc += 1
+            if info.n_indels_junc is None:
+                info.n_indels_junc = 0
+            info.n_indels_junc += 1
 
         # min_cov: min( total_cov[j] for each junction j in this isoform )
         # min_cov_pos: the junction [j] that attributed to argmin(total_cov[j])
@@ -222,15 +224,15 @@ def isoforms_junctions(isoforms_info, reader):
         # sd_cov: sd( total_cov[j] for each junction j in this isoform )
         if r['sample_with_cov'] != 'NA':
             sample_with_cov = int(r['sample_with_cov'])
-            if (isoforms_info[r['isoform']].min_sample_cov is None) or (isoforms_info[r['isoform']].min_sample_cov > sample_with_cov):
-                isoforms_info[r['isoform']].min_sample_cov = sample_with_cov
+            if (info.min_sample_cov is None) or (info.min_sample_cov > sample_with_cov):
+                info.min_sample_cov = sample_with_cov
 
         if r['total_coverage_unique'] != 'NA':
             total_cov = int(r['total_coverage_unique'])
             sj_covs_by_isoform[r['isoform']].append(total_cov)
-            if (isoforms_info[r['isoform']].min_cov is None) or (isoforms_info[r['isoform']].min_cov > total_cov):
-                isoforms_info[r['isoform']].min_cov = total_cov
-                isoforms_info[r['isoform']].min_cov_pos = r['junction_number']
+            if (info.min_cov is None) or (info.min_cov > total_cov):
+                info.min_cov = total_cov
+                info.min_cov_pos = r['junction_number']
 
 
     for pbid, covs in sj_covs_by_isoform.items():
