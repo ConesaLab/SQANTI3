@@ -42,7 +42,9 @@ has_data <- function(df) {
 # TODO: use render_ggplotly in every plot
 render_ggplotly <- function(plot) {
   if (exists("plot") && !is.null(plot$data) && nrow(plot$data) > 0) {
-    ggplotly(plot) %>% layout(showlegend = TRUE)
+    # Same call as ggplotly(plot), written with the caller's expression so
+    # that it can take a prebuilt widget (see "Parallel ggplotly widgets").
+    eval(call("ggplotly", substitute(plot)), parent.frame()) %>% layout(showlegend = TRUE)
   } else {
     cat("Plot data is not available or is empty.")
   }
@@ -158,6 +160,153 @@ nGenes = nrow(isoPerGene)
 nIso = nrow(data.class)
 
 ## Functions
+
+## Parallel ggplotly widgets
+
+# Each ggplotly() call costs ~0.2 s whatever the data size, and the report
+# makes dozens of them. When SQANTI3 QC passes more than one CPU, the widgets
+# are built beforehand in forked workers: the chunks below are walked to find
+# the ggplotly() and render_ggplotly() calls that will run (following for
+# loops, if conditions and assignments in a scratch environment), and every
+# call then takes its prebuilt widget. Calls that are not found, or whose
+# plot or loop variables differ, still run plotly::ggplotly(), so the
+# content of the report is the same with any number of CPUs.
+
+# Walk one chunk expression and record its ggplotly() calls in found$calls.
+find_ggplotly_calls <- function(expr, env, loop_vars, found) {
+  fun <- ""
+  if (is.call(expr)) {
+    fun <- if (is.name(expr[[1]])) as.character(expr[[1]]) else "<call>"
+  }
+  if (fun %in% c("", "function")) {
+    # A constant, a symbol or a function definition: nothing to record.
+  } else if (fun == "for") {
+    var <- as.character(expr[[2]])
+    values <- tryCatch(eval(expr[[3]], env), error = function(e) NULL)
+    for (value in values) {
+      assign(var, value, envir = env)
+      find_ggplotly_calls(expr[[4]], env, union(loop_vars, var), found)
+    }
+  } else if (fun == "if") {
+    test <- tryCatch(eval(expr[[2]], env), error = function(e) NA)
+    if (!isFALSE(test)) {
+      find_ggplotly_calls(expr[[3]], env, loop_vars, found)
+    }
+    if (!isTRUE(test) && length(expr) == 4) {
+      find_ggplotly_calls(expr[[4]], env, loop_vars, found)
+    }
+  } else {
+    if (fun %in% c("<-", "=") &&
+        !any(c("ggplotly", "render_ggplotly") %in% all.names(expr[[3]]))) {
+      tryCatch(eval(expr, env), error = function(e) NULL)
+    }
+    if (fun %in% c("ggplotly", "render_ggplotly")) {
+      args <- as.list(expr)[-1]
+      plot <- tryCatch(eval(args[[1]], env), error = function(e) NULL)
+      dots <- tryCatch(lapply(args[-1], eval, envir = env),
+                       error = function(e) NULL)
+      if (inherits(plot, "ggplot") && !is.null(dots) &&
+          (is.null(names(args)) || names(args)[1] %in% c("", "p"))) {
+        found$calls[[length(found$calls) + 1]] <- list(
+          key = paste(deparse(args[[1]]), collapse = "\n"),
+          bindings = mget(loop_vars, envir = env), dots = dots, plot = plot)
+      }
+    }
+    for (k in seq_along(expr)[-1]) {
+      if (is.call(expr[[k]])) {
+        find_ggplotly_calls(expr[[k]], env, loop_vars, found)
+      }
+    }
+  }
+  invisible(NULL)
+}
+
+# Build one widget in a worker. The layer data that plotly keeps for each
+# layer, and the environments of its formulas, would be copied back with
+# every widget (hundreds of MB on large inputs); they are dropped here and
+# the layer data is attached again in the main process.
+build_ggplotly_widget <- function(call) {
+  widget <- tryCatch(do.call(plotly::ggplotly, c(list(call$plot), call$dots)),
+                     error = function(e) NULL)
+  result <- NULL
+  if (!is.null(widget)) {
+    ids <- names(widget$x$visdat)
+    widget$x$visdat <- NULL
+    widget$x$attrs <- rapply(widget$x$attrs, function(f) {
+      environment(f) <- globalenv()
+      f
+    }, classes = "formula", how = "replace")
+    result <- list(widget = widget, ids = ids)
+  }
+  result
+}
+
+# Return the prebuilt widget for a ggplotly() call, or NULL if there is none.
+take_prebuilt_widget <- function(expr, env, plot, dots) {
+  parts <- c("data", "layers", "mapping", "theme", "labels")
+  widget <- NULL
+  for (built in prebuilt_widgets[[paste(deparse(expr), collapse = "\n")]]) {
+    if (is.null(widget) && !is.null(built$widget) &&
+        identical(built$dots, dots) &&
+        length(built$ids) == length(plot$layers) &&
+        identical(built$bindings,
+                  mget(names(built$bindings), envir = env, inherits = TRUE,
+                       ifnotfound = list(NULL))) &&
+        identical(lapply(parts, function(x) built$plot[[x]]),
+                  lapply(parts, function(x) plot[[x]]))) {
+      widget <- built$widget
+      # Same closures as plotly's (their code is part of the widget JSON).
+      widget$x$visdat <- setNames(lapply(plot$layers, function(layer) {
+        x <- layer$layer_data(plot$data)
+        function(y) x
+      }), built$ids)
+    }
+  }
+  widget
+}
+
+prebuilt_widgets <- list()
+if (report.cpus > 1 && .Platform$OS.type == "unix") {
+  found <- new.env()
+  found$calls <- list()
+  scratch <- new.env(parent = globalenv())
+  chunks <- knitr::knit_code$get()
+  for (label in setdiff(names(chunks), knitr::opts_current$get("label"))) {
+    run <- attr(chunks[[label]], "chunk_opts")$eval
+    run <- if (is.null(run)) TRUE else tryCatch(eval(run, scratch),
+                                                error = function(e) TRUE)
+    exprs <- tryCatch(parse(text = chunks[[label]]),
+                      error = function(e) expression())
+    if (!isFALSE(run)) {
+      for (expr in exprs) {
+        find_ggplotly_calls(expr, scratch, character(0), found)
+      }
+    }
+  }
+  if (length(found$calls) > 0) {
+    built <- parallel::mclapply(found$calls, build_ggplotly_widget,
+                                mc.cores = min(report.cpus,
+                                               length(found$calls)))
+    for (k in seq_along(found$calls)) {
+      call <- found$calls[[k]]
+      if (is.list(built[[k]])) {
+        call$widget <- built[[k]]$widget
+        call$ids <- built[[k]]$ids
+      }
+      prebuilt_widgets[[call$key]] <- c(prebuilt_widgets[[call$key]],
+                                        list(call))
+    }
+  }
+  # From here on, ggplotly() in the chunks takes the prebuilt widget.
+  ggplotly <- function(p, ...) {
+    widget <- take_prebuilt_widget(substitute(p), parent.frame(), p,
+                                   list(...))
+    if (is.null(widget)) {
+      widget <- plotly::ggplotly(p, ...)
+    }
+    widget
+  }
+}
 
 
 

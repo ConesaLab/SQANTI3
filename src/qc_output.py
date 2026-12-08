@@ -78,9 +78,13 @@ def write_isoform_hits(outdir,prefix, isoforms_info):
             fout_hits.writerow(r)
     os.remove(isoform_hits_name+'_tmp')
 
-def generate_report(saturation,report, outputClassPath, outputJuncPath):
+def generate_report(saturation,report, outputClassPath, outputJuncPath, cpus=1):
+    """
+    Run the R script of the SQANTI3 QC report. With more than one CPU, the report builds its
+    interactive plots in parallel (same report content).
+    """
     qc_logger.info("**** Generating SQANTI3 report.")
-    cmd = f"{RSCRIPTPATH} {RSCRIPT_QC_REPORT} {outputClassPath} {outputJuncPath} {utilitiesPath} {saturation} {report}"
+    cmd = f"{RSCRIPTPATH} {RSCRIPT_QC_REPORT} {outputClassPath} {outputJuncPath} {utilitiesPath} {saturation} {report} {cpus}"
     logFile = f"{os.path.dirname(outputClassPath)}/logs/final_report.log"
     run_command(cmd,qc_logger,logFile,"SQANTI3 report")
 

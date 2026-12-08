@@ -17,9 +17,10 @@ junc.file <- args[2]
 utilities.path <- args[3]
 saturation.curves <- args[4]
 report.format <- args[5]
+report.cpus <- if (length(args) >= 6) suppressWarnings(as.integer(args[6])) else 1L
 
 if (length(args) < 5) {
-  stop("Incorrect number of arguments! Script usage is: [classification file] [junction file] [utilities directory path] [True/False for saturation curves] [pdf|html|both]. Abort!")
+  stop("Incorrect number of arguments! Script usage is: [classification file] [junction file] [utilities directory path] [True/False for saturation curves] [pdf|html|both] [number of CPUs (optional, default 1)]. Abort!")
 }
 
 if (!(saturation.curves %in% c('True', 'False'))) {
@@ -28,6 +29,10 @@ if (!(saturation.curves %in% c('True', 'False'))) {
 
 if (!(report.format %in% c("pdf", "html", "both"))) {
   stop("Report format needs to be: pdf, html, or both. Abort!")
+}
+
+if (is.na(report.cpus) || report.cpus < 1) {
+  stop("Number of CPUs needs to be a positive integer. Abort!")
 }
 
 source(paste(utilities.path, "/report_qc/generatePDFreport.R", sep = "/"))
@@ -128,7 +133,25 @@ suppressMessages(library(dplyr))
 
 ########## Classification information
 
-data.class = read.table(class.file, header=T, as.is=T, sep="\t")
+# Read a SQANTI3 table with data.table::fread (installed with plotly) and
+# convert each column with type.convert(), as read.table(header=T, as.is=T,
+# sep="\t") does, so every column keeps the same name, type and values.
+read_sqanti_table <- function(file){
+  df <- data.table::fread(file, sep="\t", header=TRUE, colClasses="character",
+                          na.strings="NA", strip.white=FALSE,
+                          blank.lines.skip=TRUE, data.table=FALSE)
+  names(df) <- make.names(names(df), unique=TRUE)
+  df[] <- lapply(df, type.convert, as.is=TRUE)
+  df
+}
+
+# unique() of a data frame, finding the duplicated rows with data.table (the
+# data.frame method pastes every row, which is slow on junction tables).
+unique_rows <- function(df){
+  df[!duplicated(data.table::as.data.table(df)), , drop=FALSE]
+}
+
+data.class = read_sqanti_table(class.file)
 rownames(data.class) <- data.class$isoform
 
 xaxislevelsF1 <- c("full-splice_match","incomplete-splice_match","novel_in_catalog","novel_not_in_catalog", "genic","antisense","fusion","intergenic","genic_intron");
@@ -155,52 +178,43 @@ legendLabelF1 <- levels(as.factor(data.class$coding));
 
 ####### SRTM and SNTM functions
 
-STM_function <- function(x){
-  five=FALSE
-  three=FALSE
-  sj=FALSE
-  ev_sj <- !is.na(x["min_cov"]) & as.numeric(x["exons"])>1
-  ref_TSS <- FALSE
-  ref_TTS <- FALSE
-  
+STM_function <- function(df){
+  # Vectorised over the rows of data.class. Each column is first turned into
+  # the strings that apply() used to see (as.matrix of the data frame), so
+  # the result is the same as applying the former row-wise version.
+  col <- function(name){
+    x <- df[[name]]
+    if (is.null(x)) return(rep(NA_character_, nrow(df)))
+    if (is.character(x)) return(x)
+    miss <- is.na(x)
+    x <- if (length(levels(x))) as.vector(x) else format(x)
+    is.na(x) <- miss
+    x
+  }
+  min_cov <- col("min_cov")
+  ev_sj <- !is.na(min_cov) & as.numeric(col("exons"))>1
+
   # Get the reference TSS and TTS
-  if (!is.na(x["diff_to_gene_TSS"])){
-    if (abs(as.numeric(x["diff_to_gene_TSS"]))<=50){
-      ref_TSS <- TRUE
-    }
-  }
-  
-  if (!is.na(x["diff_to_gene_TTS"])){
-    if (abs(as.numeric(x["diff_to_gene_TTS"]))<=50){
-      ref_TTS <- TRUE
-    }
-  }
-  
+  tss <- col("diff_to_gene_TSS")
+  tts <- col("diff_to_gene_TTS")
+  ref_TSS <- !is.na(tss) & abs(as.numeric(tss))<=50
+  ref_TTS <- !is.na(tts) & abs(as.numeric(tts))<=50
+
   # Determine if the isoform is fully supported
-  w_cage <- !is.na(x["within_CAGE_peak"]) & x["within_CAGE_peak"] == "True"
-  if ( ref_TSS || w_cage  ){
-    five = TRUE
-  }
-  w_polya <- !is.na(x["within_polyA_site"]) & x["within_polyA_site"] == "True"
-  if (ref_TTS || w_polya || !is.na(x["polyA_motif"])){
-    three=TRUE
-  }
-  if (x["structural_category"]=="FSM" | x["structural_category"]=="ISM"){
-    sj=TRUE
-  }else if ( ev_sj ){
-    if (as.numeric(x["min_cov"])>0){
-      sj=TRUE
-    }
-  }
-  
-  if (five && three && sj){
-    return("Fully supported")
-  }else{
-    return("Not fully supported")
-  }
+  cage <- col("within_CAGE_peak")
+  w_cage <- !is.na(cage) & cage == "True"
+  five <- ref_TSS | w_cage
+  polya <- col("within_polyA_site")
+  w_polya <- !is.na(polya) & polya == "True"
+  three <- ref_TTS | w_polya | !is.na(col("polyA_motif"))
+  category <- col("structural_category")
+  sj <- category=="FSM" | category=="ISM" | (ev_sj & as.numeric(min_cov)>0)
+
+  setNames(ifelse(five & three & sj, "Fully supported", "Not fully supported"),
+           rownames(df))
 }
 
-data.class$STM <- apply(data.class,1, STM_function)
+data.class$STM <- STM_function(data.class)
 ################################
 
 data.FSMISM <- subset(data.class, structural_category %in% c('FSM', 'ISM'))
@@ -246,7 +260,7 @@ subcategories.NIC <- list(data.comb_annot_js_NIC, data.comb_annot_ss_NIC, data.i
 subcategories.NNC <- list(data.comb_annot_js_NNC, data.comb_annot_ss_NNC, data.intron_ret_NNC, data.mono_ex_intron_ret_NNC, data.one_don_acc)
 
 ########### Junction information
-data.junction <- read.table(junc.file, header=T, as.is=T, sep="\t")
+data.junction <- read_sqanti_table(junc.file)
 
 # make a unique identifier using chrom_strand_start_end
 data.junction$junctionLabel = with(data.junction, paste(chrom, strand, genomic_start_coord, genomic_end_coord, sep="_"))
@@ -257,8 +271,8 @@ data.junction$SJ_type <- factor(data.junction$SJ_type, levels=c("known_canonical
 
 data.junction$structural_category = data.class[data.junction$isoform, "structural_category"]
 
-uniqJunc <- unique(data.junction[,c("junctionLabel", "SJ_type", "total_coverage_unique")]);
-uniqJuncRTS <- unique(data.junction[,c("junctionLabel","SJ_type", "RTS_junction")]);
+uniqJunc <- unique_rows(data.junction[,c("junctionLabel", "SJ_type", "total_coverage_unique")]);
+uniqJuncRTS <- unique_rows(data.junction[,c("junctionLabel","SJ_type", "RTS_junction")]);
 
 ########## Generating plots
 
@@ -1512,7 +1526,7 @@ if (sum(data.junction$RTS_junction=='TRUE') > 0) {
 
 if (!all(is.na(data.junction$total_coverage_unique))){
   
-  uniqJuncCov <- unique(data.junction[,c("junctionLabel","SJ_type", "total_coverage_unique")])
+  uniqJuncCov <- unique_rows(data.junction[,c("junctionLabel","SJ_type", "total_coverage_unique")])
   
   e <- data.frame(table(uniqJuncCov$SJ_type))
   f <- data.frame(table(uniqJuncCov[which(uniqJuncCov$total_coverage_unique>0),"SJ_type"]))
