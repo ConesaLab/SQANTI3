@@ -25,7 +25,12 @@ def isoform_classification_pipeline(
     fout_junc.writeheader()
 
     isoforms_info = {}
-    for _,records in isoforms_by_chr.items():
+    # The records of each chromosome are taken out of isoforms_by_chr (which is not used
+    # after this step) as it is classified, so their memory is freed while the results of
+    # the following chromosomes are kept: the records and the results of every query are
+    # never all in memory at once
+    for chrom in list(isoforms_by_chr):
+        records = isoforms_by_chr.pop(chrom)
         for rec in records:
             # Find best reference hit
             isoform_hit = classify_isoform(rec, refs_1exon_by_chr, refs_exons_by_chr, junctions_by_chr,

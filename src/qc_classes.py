@@ -197,7 +197,9 @@ class genePredRecord(object):
         else:
             return (reverse_complement(seq_a, inplace=False)+reverse_complement(seq_d, inplace=False)).upper()
 
-@dataclass
+# Slots instead of a __dict__: one object is kept for every query, and with 72 fields
+# its __dict__ cannot share keys with the other objects (about 1 KB more per query)
+@dataclass(slots=True)
 class myQueryTranscripts:
     isoform: str
     chrom: Optional[str] = None
@@ -427,11 +429,12 @@ class myQueryTranscripts:
     
     # Output methods
     def __str__(self):
-        return str([{k: getattr(self, k)} for k in vars(self)])
+        return str([{k: getattr(self, k)} for k in self.__slots__])
         # return f"{self.isoform}: {self.geneName()} ({self.structural_category})"
 
     def as_dict(self):
-        base = self.__dict__.copy()
+        # __slots__ holds the field names in their declaration order
+        base = {name: getattr(self, name) for name in self.__slots__}
         base["ratio_exp"] = self.ratioExp()
         base["ORF_length"] = self.get_orf_size()
         base["associated_gene"] = self.geneName()
