@@ -135,7 +135,7 @@ def run(args, genome_dict=None, reference=None):
         ## Generating report
         if args.report != 'skip':
             # Main SQANTI3 report
-            generate_report(args.saturation, args.report, outputClassPath, outputJuncPath)
+            generate_report(args.saturation, args.report, outputClassPath, outputJuncPath, args.cpus)
          # Run TUSCO benchmarking report if requested
 
         if hasattr(args, 'tusco') and args.tusco:

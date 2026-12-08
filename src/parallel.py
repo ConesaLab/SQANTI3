@@ -560,7 +560,7 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     cleanup(outputClassPath, outputJuncPath)
 
     if args.report != 'skip':
-        generate_report(args.saturation,args.report, outputClassPath, outputJuncPath)
+        generate_report(args.saturation,args.report, outputClassPath, outputJuncPath, args.cpus)
 
 # Run TUSCO benchmarking report if requested
     if hasattr(args, 'tusco') and args.tusco:
