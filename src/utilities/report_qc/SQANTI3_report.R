@@ -136,10 +136,18 @@ suppressMessages(library(dplyr))
 # Read a SQANTI3 table with data.table::fread (installed with plotly) and
 # convert each column with type.convert(), as read.table(header=T, as.is=T,
 # sep="\t") does, so every column keeps the same name, type and values.
-read_sqanti_table <- function(file){
+# If columns is given, only those columns present in the file are read, in
+# file order.
+read_sqanti_table <- function(file, columns=NULL){
+  select <- NULL
+  if (!is.null(columns)) {
+    header <- names(data.table::fread(file, sep="\t", header=TRUE, nrows=0))
+    select <- header[header %in% columns]
+  }
   df <- data.table::fread(file, sep="\t", header=TRUE, colClasses="character",
                           na.strings="NA", strip.white=FALSE,
-                          blank.lines.skip=TRUE, data.table=FALSE)
+                          blank.lines.skip=TRUE, data.table=FALSE,
+                          select=select)
   names(df) <- make.names(names(df), unique=TRUE)
   df[] <- lapply(df, type.convert, as.is=TRUE)
   df
@@ -260,7 +268,14 @@ subcategories.NIC <- list(data.comb_annot_js_NIC, data.comb_annot_ss_NIC, data.i
 subcategories.NNC <- list(data.comb_annot_js_NNC, data.comb_annot_ss_NNC, data.intron_ret_NNC, data.mono_ex_intron_ret_NNC, data.one_don_acc)
 
 ########### Junction information
-data.junction <- read_sqanti_table(junc.file)
+# Only the junction columns the report uses (the junction table can be
+# several GB in memory). Both coverage columns are kept so that
+# data.junction$total_coverage stays an ambiguous partial match (NULL).
+junction.columns <- c("isoform", "chrom", "strand", "genomic_start_coord",
+                      "genomic_end_coord", "junction_category", "canonical",
+                      "RTS_junction", "total_coverage_unique",
+                      "total_coverage_multi")
+data.junction <- read_sqanti_table(junc.file, junction.columns)
 
 # make a unique identifier using chrom_strand_start_end
 data.junction$junctionLabel = with(data.junction, paste(chrom, strand, genomic_start_coord, genomic_end_coord, sep="_"))
@@ -3114,6 +3129,12 @@ p36 <- ggplot(data.class, aes(x=CDS_type, y=psauron_score, fill=CDS_type)) +
   theme(axis.text.x = element_text(angle = 45,margin=margin(15,0,0,0), size=12))
 }
 ###** Output plots
+
+# Keep the HTML of the interactive plots out of pandoc. rmarkdown would
+# pass it to pandoc as raw blocks, which pandoc parses at several GB of
+# memory on large catalogues; with this option rmarkdown sets the HTML
+# aside before pandoc and puts it back unchanged afterwards.
+options(htmltools.preserve.raw = FALSE)
 
 if (report.format == 'both') {
   invisible(generatePDFreport())
