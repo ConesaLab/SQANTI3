@@ -1,13 +1,20 @@
 #!/usr/bin/env python
+import argparse
 import subprocess, os, sys, fnmatch
+import numpy as np
 import pandas as pd
 import hashlib
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 # SQANTI_Reads: Structural and Quality Annotation of Novel Transcripts in reads
 # Author: Carolina Monzo
 
 from src.reads_argparse import reads_argparser
 from src.module_logging import reads_logger, update_logger
+from src.commands import minimap2_index_command, split_minimap2_args
+from src.helpers import has_reference_sequences
+from src.parallel import available_cpu_count, chunk_cpu_plan, read_shared_inputs, run_workers
 import logging
 
 __author__  = "carolina.monzo@csic.es"
@@ -39,6 +46,12 @@ END{ emit() }'''
 utilitiesPath = os.path.join(os.path.dirname(os.path.realpath(__file__)), "src/utilities")
 sys.path.insert(0, utilitiesPath)
 sqantiqcPath = os.path.join(os.path.dirname(os.path.realpath(__file__)))
+
+# Extensions of the read files of a sample: FASTQ, plain or gzipped
+FASTQ_EXTENSIONS = (".fastq", ".fastq.gz", ".fq", ".fq.gz")
+# Structural categories that SQANTI3-QC names novelGene_N, one name per read, and that
+# SQANTI-reads groups into novel genes by exon overlap across the samples
+NOVEL_GENE_CATEGORIES = ("intergenic", "genic_intron")
 
 
 def _run_parallel(func, items, jobs):
@@ -92,11 +105,83 @@ def fill_design_table(args):
         
     return(df)
 
-def _run_qc_cmd(cmd):
-    # cmd is an argv list (built in get_method_runSQANTI3). Run WITHOUT a shell so
-    # sample paths containing spaces/quotes/other shell metacharacters are passed as
-    # literal arguments and cannot break the command or inject anything.
-    subprocess.check_call(cmd)
+def sample_cpu_plan(cpus: int, n_samples: int, jobs: int | str, chunks: int | str,
+                    available_cpus: int) -> tuple[int, int, int]:
+    """Share the CPUs of the run among the samples whose SQANTI3-QC runs at the same time.
+
+    -t is the CPU budget of the whole run, limited to the CPUs this process may use. As many
+    samples as CPUs run at once (at most --jobs), each with an equal share of the budget, and
+    with --chunks auto each sample is split in as many chunks as CPUs it gets, so that the
+    budget is used even when there are fewer samples than CPUs.
+
+    :param cpus: CPU budget of the run (-t)
+    :param n_samples: number of samples to run SQANTI3-QC on
+    :param jobs: maximum number of samples at once (-j), or 'auto'
+    :param chunks: chunks of each sample (-n), or 'auto'
+    :param available_cpus: CPUs this process may use
+    :return: (samples that run at once, CPUs of each sample, chunks of each sample)
+    """
+    n_targets = n_samples if jobs == 'auto' else min(n_samples, jobs)
+    max_workers, sample_cpus = chunk_cpu_plan(cpus, n_targets, available_cpus)
+    sample_chunks = sample_cpus if chunks == 'auto' else chunks
+
+    return max_workers, sample_cpus, sample_chunks
+
+def thread_jobs(args) -> int:
+    """Number of threads for the per-sample steps after SQANTI3-QC (UJC hashing and tables):
+    -j, or with -j auto the CPUs of the run.
+
+    :param args: SQANTI-reads arguments
+    :return: number of samples handled at the same time
+    """
+    result = args.jobs
+    if result == 'auto':
+        result = max(1, min(args.cpus, available_cpu_count()))
+
+    return result
+
+def _run_qc_in_process(cmd, genome_dict, reference):
+    """Run one SQANTI3-QC command inside this (forked) process, with the genome and the
+    reference annotation that SQANTI-reads read once for all the samples.
+
+    :param cmd: argv list of the SQANTI3-QC command (python sqanti3_qc.py ...)
+    :param genome_dict: genome read by read_shared_inputs, or None to read it here
+    :param reference: parsed reference annotation, or None to parse it here
+    """
+    from sqanti3_qc import run_qc
+    from src.qc_argparse import qc_argparse
+    # The log file inherited from SQANTI-reads is closed in this process only, so that
+    # update_logger can point the QC log at the folder of the sample
+    for handler in reads_logger.handlers:
+        if isinstance(handler, logging.FileHandler):
+            handler.close()
+    run_qc(qc_argparse().parse_args(cmd[2:]), genome_dict, reference)
+
+def _run_qc_samples(args, qc_cmds):
+    """Run the SQANTI3-QC commands of the samples, several at once within the CPU budget.
+
+    With the fork start method (Linux), the genome is read and the reference annotation parsed
+    once here, and every sample runs in a forked process that shares them, instead of each
+    sample reading its own copy. Otherwise each sample reads its own, as a separate run would.
+
+    :param args: SQANTI-reads arguments
+    :param qc_cmds: argv lists of the SQANTI3-QC commands, without -t and -n
+    :raises RuntimeError: if the SQANTI3-QC of any sample fails
+    """
+    max_workers, sample_cpus, sample_chunks = sample_cpu_plan(
+        args.cpus, len(qc_cmds), args.jobs, args.chunks, available_cpu_count())
+    reads_logger.info(f"Running SQANTI3-QC for {len(qc_cmds)} sample(s): up to {max_workers} at "
+                      f"the same time, with {sample_cpus} CPUs and {sample_chunks} chunks each")
+    for cmd in qc_cmds:
+        cmd += ["-t", str(sample_cpus), "-n", str(sample_chunks)]
+    # The reference annotation is parsed as SQANTI3-QC parses it for a sample: without gene names
+    # and IsoAnnotLite, which SQANTI-reads does not ask for
+    shared = argparse.Namespace(refFasta=args.refFasta, refGTF=args.refGTF, dir=args.OUTPUT,
+                                output="sqanti_reads", genename=False, isoAnnotLite=False)
+    genome_dict, reference = read_shared_inputs(shared)
+    run_workers([(cmd[cmd.index("-o") + 1], _run_qc_in_process, (cmd, genome_dict, reference))
+                 for cmd in qc_cmds],
+                max_workers, shared_inputs=genome_dict is not None)
 
 def _matches_file_acc(file_name: str, file_acc: str, extension: str) -> bool:
     """Tell whether a file name belongs to a file accession.
@@ -124,7 +209,8 @@ def _matches_file_acc(file_name: str, file_acc: str, extension: str) -> bool:
 
     return result
 
-def _find_sample_file(input_dir: str, file_acc: str, extension: str,
+def _find_sample_file(input_dir: str, file_acc: str,
+                      extension: str | tuple[str, ...],
                       design_accs: list[str]) -> str | None:
     """Find the input file of one sample in the raw data directory.
 
@@ -136,7 +222,8 @@ def _find_sample_file(input_dir: str, file_acc: str, extension: str,
     Args:
         input_dir: Directory with the FASTQ/GTF files of the samples.
         file_acc: File accession of the sample.
-        extension: fnmatch pattern of the extension, e.g. ".fastq".
+        extension: fnmatch pattern of the extension, e.g. ".fastq", or
+            a tuple of patterns, any of which can match.
         design_accs: File accessions of all the samples in the design.
 
     Returns:
@@ -146,14 +233,16 @@ def _find_sample_file(input_dir: str, file_acc: str, extension: str,
         SystemExit: If several files match, since picking one of them
             would be arbitrary.
     """
+    patterns = (extension,) if isinstance(extension, str) else extension
     longer_accs = [acc for acc in design_accs
                    if acc != file_acc and acc.startswith(file_acc)]
     file_names = os.listdir(input_dir) if os.path.isdir(input_dir) else []
     candidates = sorted(
         name for name in file_names
-        if _matches_file_acc(name, file_acc, extension)
-        and not any(_matches_file_acc(name, acc, extension)
-                    for acc in longer_accs)
+        if any(_matches_file_acc(name, file_acc, pattern)
+               for pattern in patterns)
+        and not any(_matches_file_acc(name, acc, pattern)
+                    for acc in longer_accs for pattern in patterns)
         and os.path.isfile(os.path.join(input_dir, name))
     )
     if len(candidates) > 1:
@@ -167,9 +256,50 @@ def _find_sample_file(input_dir: str, file_acc: str, extension: str,
 
     return result
 
+def _needs_alignment(reads_file: str) -> bool:
+    """Tell whether SQANTI3-QC aligns the reads of a file: FASTQ files and BAM/SAM files without
+    @SQ header lines (unaligned reads) are aligned, BAM/SAM files with them are used as they are.
+
+    :param reads_file: FASTQ, BAM or SAM file of a sample
+    :return: True if the reads are aligned by SQANTI3-QC
+    """
+    result = True
+    if reads_file.endswith((".bam", ".sam")):
+        result = not has_reference_sequences(reads_file)
+
+    return result
+
+def _share_minimap2_index(args, align_cmds: list[list[str]]) -> str | None:
+    """Give the SQANTI3-QC commands that align with minimap2 a single genome index, so that it is
+    not built again by each sample. The index is --minimap2_index if given; otherwise, with two or
+    more samples to align, it is built here with the same minimap2 options used to align.
+
+    :param args: SQANTI-reads arguments (refFasta, OUTPUT, cpus and the minimap2 options)
+    :param align_cmds: QC commands of the samples that minimap2 aligns; the index is added to them
+    :return: the index built here, to remove once the QC runs end, or None if none was built
+    :raises subprocess.CalledProcessError: if minimap2 fails to build the index
+    """
+    result = None
+    index = args.minimap2_index
+    if index is None and len(align_cmds) >= 2:
+        index = os.path.join(args.OUTPUT, f"{os.path.basename(args.refFasta)}."
+                                          f"{args.minimap2_preset.replace(':', '_')}.mmi")
+        reads_logger.info(f"Building the minimap2 index {index}, shared by the {len(align_cmds)} "
+                          f"samples to align")
+        subprocess.check_call(minimap2_index_command(args.minimap2_preset, args.minimap2_args,
+                                                     args.cpus, args.refFasta, index))
+        result = index
+    if index is not None:
+        for cmd in align_cmds:
+            cmd += ["--minimap2_index", index]
+
+    return result
+
 def get_method_runSQANTI3(args, df):
 
     qc_cmds = []
+    # QC commands of the samples that minimap2 aligns, which share its genome index
+    align_cmds = []
     design_accs = df['file_acc'].astype(str).tolist()
     for index, row in df.iterrows():
         file_acc = row['file_acc']
@@ -214,8 +344,8 @@ def get_method_runSQANTI3(args, df):
                 reads_logger.debug(f'[INFO] You inputted gtfs, we will run sqanti_reads in simple mode for sample {gtf_files}')
             
             # Update output directory to be args.OUTPUT instead of args.dir.
-            # Built as an argv list (not a shell string) so it can be run without a
-            # shell — see _run_qc_cmd.
+            # Built as an argv list (not a shell string), which SQANTI3-QC's own parser reads
+            # in the process of the sample, so paths with spaces or quotes stay literal.
             cmd_sqanti = [
                 "python", f"{sqantiqcPath}/sqanti3_qc.py",
                 "--isoforms", gtf_files,
@@ -223,140 +353,266 @@ def get_method_runSQANTI3(args, df):
                 "--refFasta", args.refFasta,
                 "--min_ref_len", str(args.min_ref_len),
                 "--aligner_choice", args.aligner_choice,
-                "-t", str(args.cpus),
                 "-d", f"{args.OUTPUT}/{file_acc}",
                 "-o", sampleID,
                 "-s", str(args.sites),
-                "-n", str(args.chunks),
+                "--report", "skip",
             ]
 
             qc_cmds.append(cmd_sqanti)
             continue
 
-        # Check for .fastq files
-        fastq_files = _find_sample_file(args.input_dir, str(file_acc), ".fastq", design_accs)
-        if fastq_files is not None:
+        # Check for reads in a .bam or .sam file, used instead of a .fastq file of the same
+        # sample. SQANTI3-QC uses the alignments of an aligned file, and aligns the reads of
+        # an unaligned one (e.g. PacBio BAM, without @SQ header lines)
+        aligned_files = _find_sample_file(args.input_dir, str(file_acc), ".[bs]am", design_accs)
+        fastq_files = _find_sample_file(args.input_dir, str(file_acc), FASTQ_EXTENSIONS, design_accs)
+        if aligned_files is not None and fastq_files is not None:
+            reads_logger.info(f"Both {aligned_files} and {fastq_files} match file_acc {file_acc}: "
+                              f"using the reads of {aligned_files}")
+        reads_files = aligned_files if aligned_files is not None else fastq_files
+        if reads_files is not None:
             if not args.refFasta or os.path.isfile(args.refFasta) is False:
-                reads_logger.error(f'[ERROR] You inputted fastq files to map but no reference genome FASTA')
+                reads_logger.error(f'[ERROR] You inputted reads (fastq, bam or sam) but no reference genome FASTA')
                 sys.exit(-1)
             if os.path.isfile(args.refGTF) is False:
-                reads_logger.error(f'[ERROR] You inputted fastq files to map but no reference annotation GTF')
+                reads_logger.error(f'[ERROR] You inputted reads (fastq, bam or sam) but no reference annotation GTF')
                 sys.exit(-1)
             if args.verbose:
-                reads_logger.debug(f'[INFO] You inputted reads, we will run sqanti_reads in simple mode for sample {fastq_files}')
+                reads_logger.debug(f'[INFO] You inputted reads, we will run sqanti_reads in simple mode for sample {reads_files}')
 
             # Update output directory to be args.OUTPUT instead of args.dir.
-            # Built as an argv list (not a shell string) so it can be run without a
-            # shell — see _run_qc_cmd.
+            # Built as an argv list (not a shell string), which SQANTI3-QC's own parser reads
+            # in the process of the sample, so paths with spaces or quotes stay literal.
             cmd_sqanti = [
                 "python", f"{sqantiqcPath}/sqanti3_qc.py",
-                "--isoforms", fastq_files,
+                "--isoforms", reads_files,
                 "--refGTF", args.refGTF,
                 "--refFasta", args.refFasta,
                 "--min_ref_len", str(args.min_ref_len),
                 "--aligner_choice", args.aligner_choice,
-                "-t", str(args.cpus),
+                "--strand_source", args.strand_source,
                 "-d", f"{args.OUTPUT}/{file_acc}",
                 "-o", sampleID,
                 "-s", str(args.sites),
-                "-n", str(args.chunks),
-                "--fasta",
+                "--report", "skip",
             ]
+            # SQANTI3-QC tells aligned from unaligned BAM/SAM files; a fastq file is always mapped
+            if aligned_files is None:
+                cmd_sqanti.append("--fasta")
+            # The minimap2 options only go to the samples that minimap2 aligns. '=' keeps a
+            # value that starts with '-' from being taken for another option
+            if args.aligner_choice == "minimap2" and _needs_alignment(reads_files):
+                cmd_sqanti += ["--minimap2_preset", args.minimap2_preset,
+                               f"--minimap2_args={args.minimap2_args}"]
+                align_cmds.append(cmd_sqanti)
 
             reads_logger.debug(cmd_sqanti)
             qc_cmds.append(cmd_sqanti)
             continue
 
         # If none of the conditions are met, raise an error
-        reads_logger.error(f"ERROR: The file_acc you included in your design file ({file_acc}) does not correspond to .fastq, .gtf or directories with junctions and classification files in the {args.sqanti_dirs} or {args.input_dir} directory")
+        reads_logger.error(f"ERROR: The file_acc you included in your design file ({file_acc}) does not correspond to .fastq(.gz), .fq(.gz), .bam, .sam, .gtf or directories with junctions and classification files in the {args.sqanti_dirs} or {args.input_dir} directory")
         sys.exit(-1)
 
-    # Run the per-sample SQANTI3-QC commands (simple mode), in parallel if --jobs>1.
+    # Run the per-sample SQANTI3-QC (simple mode), sharing the CPUs of the run among the samples
     if qc_cmds:
-        reads_logger.info(f"Running SQANTI3-QC for {len(qc_cmds)} sample(s) with jobs={getattr(args, 'jobs', 1)}")
-        _run_parallel(_run_qc_cmd, qc_cmds, getattr(args, 'jobs', 1))
+        built_index = _share_minimap2_index(args, align_cmds)
+        try:
+            _run_qc_samples(args, qc_cmds)
+        finally:
+            # The index built for this run is large (several GB for a mammalian genome)
+            if built_index is not None:
+                os.remove(built_index)
+
+def novel_gene_loci(novel_df: pd.DataFrame) -> pd.Series:
+    """Group the novel reads of all the samples into novel genes by exon overlap.
+
+    Two reads belong to the same novel gene when an exon of one overlaps an exon of the other
+    by at least 1 bp on the same chromosome and strand, directly or through other reads. Each
+    gene is named after the outermost bounds of its exons (1-based, as in the GTF), so the same
+    gene has the same name in every sample of the run.
+
+    :param novel_df: one row per novel read, with columns chr, strand, start (0-based, as in
+        the classification), end and jxn_string (junction chain; NaN for monoexons)
+    :return: novel gene name of each read, with the index of novel_df
+    """
+    # Exons of each read: its span split by the introns of its junction chain. Chromosome
+    # names may contain '_', so the introns are the numbers after the strand token.
+    exon_rows = []
+    for pos, (start, end, jxn) in enumerate(zip(novel_df["start"], novel_df["end"],
+                                                novel_df["jxn_string"])):
+        bounds = [int(start) + 1]
+        if isinstance(jxn, str):
+            tokens = jxn.split("_")
+            strand_pos = max(i for i, token in enumerate(tokens) if token in ("+", "-", "."))
+            for i, token in enumerate(tokens[strand_pos + 1:]):
+                bounds.append(int(token) - 1 if i % 2 == 0 else int(token) + 1)
+        bounds.append(int(end))
+        exon_rows += [(pos, bounds[i], bounds[i + 1]) for i in range(0, len(bounds), 2)]
+    exons = pd.DataFrame(exon_rows, columns=["read", "start", "end"], dtype="int64")
+    exons["chr"] = novel_df["chr"].to_numpy()[exons["read"].to_numpy()]
+    exons["strand"] = novel_df["strand"].to_numpy()[exons["read"].to_numpy()]
+    exons = exons.sort_values(["chr", "strand", "start"], kind="stable")
+
+    # An exon opens a new exon cluster when it starts after every earlier exon of its
+    # chromosome and strand has ended. Reads that share an exon cluster, and clusters that
+    # share a read, are one gene: connected components of the read-cluster graph.
+    result = pd.Series(index=novel_df.index, dtype=object)
+    if len(novel_df) > 0:
+        keys = [exons["chr"], exons["strand"]]
+        prev_end = exons.groupby(keys)["end"].cummax().groupby(keys).shift()
+        exons["cluster"] = (prev_end.isna() | (exons["start"] > prev_end)).cumsum() - 1
+        n_reads = len(novel_df)
+        n_nodes = n_reads + int(exons["cluster"].max()) + 1
+        graph = coo_matrix((np.ones(len(exons)),
+                            (exons["read"].to_numpy(), n_reads + exons["cluster"].to_numpy())),
+                           shape=(n_nodes, n_nodes))
+        labels = connected_components(graph, directed=False)[1][:n_reads]
+        exons["gene"] = labels[exons["read"].to_numpy()]
+        genes = exons.groupby("gene").agg(chr=("chr", "first"), strand=("strand", "first"),
+                                          start=("start", "min"), end=("end", "max"))
+        names = ("novelGene_" + genes["chr"] + "_" + genes["strand"] + "_"
+                 + genes["start"].astype(str) + "_" + genes["end"].astype(str))
+        result = pd.Series(names.reindex(labels).to_numpy(), index=novel_df.index,
+                           dtype=object)
+
+    return result
+
+def _ujc_paths(args, row):
+    """Input and output path prefixes of a sample for the UJC step.
+
+    :param args: SQANTI-reads arguments
+    :param row: design row of the sample
+    :return: (prefix of the SQANTI3-QC outputs, prefix of the SQANTI-reads outputs)
+    """
+    file_acc = row['file_acc']
+    sampleID = row['sampleID']
+
+    # Check if we processed this sample just now (in get_method_runSQANTI3)
+    # If so, the output is already in args.OUTPUT.
+    # If not (fast mode), the output is in args.dir.
+    possible_input_path_new = os.path.join(args.OUTPUT, file_acc, sampleID)
+
+    # We check for the classification file to confirm presence
+    if os.path.exists(f"{possible_input_path_new}_classification.txt"):
+         inputPathPrefix = possible_input_path_new
+    elif args.sqanti_dirs and os.path.exists(os.path.join(args.sqanti_dirs, file_acc, f"{sampleID}_classification.txt")):
+         inputPathPrefix = os.path.join(args.sqanti_dirs, file_acc, sampleID)
+    else:
+         reads_logger.error(f"Could not find SQANTI3 output for sample {sampleID} in {args.OUTPUT} or {args.sqanti_dirs}")
+         sys.exit(-1)
+
+    # Output: Always args.OUTPUT (where we write modified files)
+    outputPathPrefix = os.path.join(args.OUTPUT, file_acc, sampleID)
+
+    # Create output directory if it doesn't exist
+    os.makedirs(os.path.dirname(outputPathPrefix), exist_ok=True)
+
+    return inputPathPrefix, outputPathPrefix
+
+def _build_ujc_chains(inputPathPrefix, outputPathPrefix):
+    """Write the junction chain of every multi-exon transcript of a sample to its
+    tmp_UJC.txt file, in a single streaming awk pass over the corrected GTF.
+
+    :param inputPathPrefix: prefix of the SQANTI3-QC outputs of the sample
+    :param outputPathPrefix: prefix of the SQANTI-reads outputs of the sample
+    """
+    # Build every multi-exon transcript's junction chain directly from the
+    # corrected GTF in a single streaming awk pass (see _UJC_AWK above). This
+    # replaces the gffread -> gtftools -> bedtools pipeline whose gffread step
+    # alone took ~11 h on a 6 GB GTF and whose gtftools step took ~75 min/sample.
+    # Nothing downstream reads the (previously gffread-rewritten) corrected GTF —
+    # only the classification and junction files are loaded — so it is no longer
+    # copied or rewritten.
+    input_gtf = f"{inputPathPrefix}_corrected.gtf"
+    if not os.path.exists(input_gtf):
+        reads_logger.error(f"Input GTF not found: {input_gtf}")
+        sys.exit(-1)
+
+    # Invoke awk WITHOUT a shell: the program and the GTF path are passed as argv
+    # elements and stdout is redirected through a Python file handle, so a sample
+    # path containing spaces/quotes/other shell metacharacters cannot break the
+    # command or inject anything. LC_ALL=C (via env, not a shell prefix) keeps
+    # gawk's byte ops (index/substr) out of slow multibyte-locale paths; the awk is
+    # otherwise I/O-bound on the GTF read.
+    ujc_txt = f"{outputPathPrefix}tmp_UJC.txt"
+    _awk_env = {**os.environ, "LC_ALL": "C"}
+    try:
+        with open(ujc_txt, "w") as _ujc_out:
+            subprocess.check_call(["awk", _UJC_AWK, input_gtf],
+                                  stdout=_ujc_out, env=_awk_env)
+    except subprocess.CalledProcessError:
+        reads_logger.error(f"ERROR building UJC chains (awk) from {input_gtf}")
+        sys.exit(-1)
+
+def _read_ujc_chains(inputPathPrefix, outputPathPrefix):
+    """Classification of a sample joined with the junction chains of its transcripts.
+
+    :param inputPathPrefix: prefix of the SQANTI3-QC outputs of the sample
+    :param outputPathPrefix: prefix of the SQANTI-reads outputs of the sample
+    :return: DataFrame in the row order of the classification, with columns isoform, chr,
+        start, end, strand, structural_category, associated_transcript and jxn_string
+        (NaN for monoexons)
+    """
+    ## Pandas merge to the left
+    input_classfile = f"{inputPathPrefix}_classification.txt"
+    if not os.path.exists(input_classfile):
+         reads_logger.error(f"Input classification file not found: {input_classfile}")
+         sys.exit(-1)
+
+    # Classification columns: 0=isoform, 1=chrom, 2=start, 3=end, 4=strand,
+    # 7=structural_category, 11=associated_transcript. (Earlier code mislabeled
+    # col 2=start as "strand" and col 7=structural_category as "associated_transcript",
+    # which corrupted the monoexon UJC — every monoexon got a unique, unshareable hash.)
+    clas_df = pd.read_csv(input_classfile, sep = "\t", usecols = [0, 1, 2, 3, 4, 7, 11], dtype = "str")
+    clas_df.columns = ["isoform", "chr", "start", "end", "strand", "structural_category", "associated_transcript"]
+    ujc_df = pd.read_csv(f"{outputPathPrefix}tmp_UJC.txt", sep = "\t", names = ["isoform", "jxn_string"], dtype = "str")
+
+    merged_df = pd.merge(clas_df, ujc_df, on = "isoform", how = "left")
+
+    return merged_df
 
 def make_UJC_hash(args, df):
 
     # Per-sample UJC hashing (single awk pass over the corrected GTF + pandas). Each sample
     # writes only into its own output dir, so samples are independent and run in
     # parallel when --jobs>1 (thread pool: the work is subprocess/I/O dominated).
-    def _one(row):
-        file_acc = row['file_acc']
-        sampleID = row['sampleID']
-        
-        # Check if we processed this sample just now (in get_method_runSQANTI3)
-        # If so, the output is already in args.OUTPUT.
-        # If not (fast mode), the output is in args.dir.
-        possible_input_path_new = os.path.join(args.OUTPUT, file_acc, sampleID)
-        
-        # We check for the classification file to confirm presence
-        if os.path.exists(f"{possible_input_path_new}_classification.txt"):
-             inputPathPrefix = possible_input_path_new
-        elif args.sqanti_dirs and os.path.exists(os.path.join(args.sqanti_dirs, file_acc, f"{sampleID}_classification.txt")):
-             inputPathPrefix = os.path.join(args.sqanti_dirs, file_acc, sampleID)
-        else:
-             reads_logger.error(f"Could not find SQANTI3 output for sample {sampleID} in {args.OUTPUT} or {args.sqanti_dirs}")
-             sys.exit(-1)
-        
-        # Output: Always args.OUTPUT (where we write modified files)
-        outputPathPrefix = os.path.join(args.OUTPUT, file_acc, sampleID)
-        
-        # Create output directory if it doesn't exist
-        os.makedirs(os.path.dirname(outputPathPrefix), exist_ok=True)
+    # The novel reads of all the samples are grouped into novel genes in between, so that
+    # a novel gene gets the same name in every sample.
+    jobs = thread_jobs(args)
+    rows = [row for _, row in df.iterrows()]
+    novel_reads = {}
 
+    def _collect_novel(row):
+        inputPathPrefix, outputPathPrefix = _ujc_paths(args, row)
         reads_logger.info("**** Calculating UJCs...")
-                
-        # Build every multi-exon transcript's junction chain directly from the
-        # corrected GTF in a single streaming awk pass (see _UJC_AWK above). This
-        # replaces the gffread -> gtftools -> bedtools pipeline whose gffread step
-        # alone took ~11 h on a 6 GB GTF and whose gtftools step took ~75 min/sample.
-        # Nothing downstream reads the (previously gffread-rewritten) corrected GTF —
-        # only the classification and junction files are loaded — so it is no longer
-        # copied or rewritten.
-        input_gtf = f"{inputPathPrefix}_corrected.gtf"
-        if not os.path.exists(input_gtf):
-            reads_logger.error(f"Input GTF not found: {input_gtf}")
-            sys.exit(-1)
+        _build_ujc_chains(inputPathPrefix, outputPathPrefix)
+        merged_df = _read_ujc_chains(inputPathPrefix, outputPathPrefix)
+        novel = merged_df.loc[merged_df["structural_category"].isin(NOVEL_GENE_CATEGORIES),
+                              ["isoform", "chr", "strand", "start", "end", "jxn_string"]]
+        novel_reads[row['sampleID']] = novel.assign(sampleID=row['sampleID'])
 
-        # Invoke awk WITHOUT a shell: the program and the GTF path are passed as argv
-        # elements and stdout is redirected through a Python file handle, so a sample
-        # path containing spaces/quotes/other shell metacharacters cannot break the
-        # command or inject anything. LC_ALL=C (via env, not a shell prefix) keeps
-        # gawk's byte ops (index/substr) out of slow multibyte-locale paths; the awk is
-        # otherwise I/O-bound on the GTF read.
-        ujc_txt = f"{outputPathPrefix}tmp_UJC.txt"
-        _awk_env = {**os.environ, "LC_ALL": "C"}
-        try:
-            with open(ujc_txt, "w") as _ujc_out:
-                subprocess.check_call(["awk", _UJC_AWK, input_gtf],
-                                      stdout=_ujc_out, env=_awk_env)
-        except subprocess.CalledProcessError:
-            reads_logger.error(f"ERROR building UJC chains (awk) from {input_gtf}")
-            sys.exit(-1)
+    _run_parallel(_collect_novel, rows, jobs)
+    novel_df = pd.concat([novel_reads[row['sampleID']] for row in rows], ignore_index=True)
+    novel_df["gene"] = novel_gene_loci(novel_df)
+    reads_logger.info(f"Grouped {len(novel_df)} novel reads into "
+                      f"{novel_df['gene'].nunique()} novel genes")
+    novel_genes = {sampleID: dict(zip(sample_df["isoform"], sample_df["gene"]))
+                   for sampleID, sample_df in novel_df.groupby("sampleID")}
 
-        ## Pandas merge to the left
-        input_classfile = f"{inputPathPrefix}_classification.txt"
-        if not os.path.exists(input_classfile):
-             reads_logger.error(f"Input classification file not found: {input_classfile}")
-             sys.exit(-1)
-             
-        # Classification columns: 0=isoform, 1=chrom, 2=start, 3=end, 4=strand,
-        # 7=structural_category, 11=associated_transcript. (Earlier code mislabeled
-        # col 2=start as "strand" and col 7=structural_category as "associated_transcript",
-        # which corrupted the monoexon UJC — every monoexon got a unique, unshareable hash.)
-        clas_df = pd.read_csv(input_classfile, sep = "\t", usecols = [0, 1, 2, 3, 4, 7, 11], dtype = "str")
-        clas_df.columns = ["isoform", "chr", "start", "end", "strand", "structural_category", "associated_transcript"]
-        ujc_df = pd.read_csv(f"{outputPathPrefix}tmp_UJC.txt", sep = "\t", names = ["isoform", "jxn_string"], dtype = "str")
-
-        merged_df = pd.merge(clas_df, ujc_df, on = "isoform", how = "left")
+    def _one(row):
+        inputPathPrefix, outputPathPrefix = _ujc_paths(args, row)
+        merged_df = _read_ujc_chains(inputPathPrefix, outputPathPrefix)
+        sample_genes = merged_df["isoform"].map(novel_genes.get(row['sampleID'], {}))
 
         # Fill in the UJC key for monoexons (multi-exon isoforms already have a
         # junction-chain jxn_string; monoexons have none). Vectorised over just the
         # monoexon subset instead of a per-row Python apply across every read — on
         # multi-million-read samples that apply dominated the "Calculating UJCs" step.
-        # Output is identical to the old row-wise keying:
-        #  - novel monoexon (no real associated_transcript) -> keyed by genomic span,
+        #  - monoexon of a novel gene -> keyed by the novel gene, so all the monoexonic
+        #    reads of a novel gene are one UJC, shared across samples;
+        #  - other novel monoexon (no real associated_transcript) -> keyed by genomic span,
         #    so distinct loci stay distinct instead of collapsing to one novel UJC;
         #  - annotated monoexon -> keyed by reference transcript, so the same
         #    monoexonic transcript is one shared UJC across samples.
@@ -369,7 +625,10 @@ def make_UJC_hash(args, df):
                          + sub["end"] + "_monoexon_" + sub["structural_category"])
             annot_key = (sub["chr"] + "_" + sub["strand"] + "_monoexon_"
                          + at.fillna("") + "_" + sub["structural_category"])
-            merged_df.loc[mono, "jxn_string"] = novel_key.where(is_novel, annot_key)
+            gene_key = (sub["chr"] + "_" + sub["strand"] + "_monoexon_"
+                        + sample_genes[mono] + "_" + sub["structural_category"])
+            merged_df.loc[mono, "jxn_string"] = (novel_key.where(is_novel, annot_key)
+                                                 .where(sample_genes[mono].isna(), gene_key))
 
         # Hash only the DISTINCT junction strings and broadcast back to every read.
         # Reads that share a UJC (the common case) collapse to a single sha256 call
@@ -382,6 +641,8 @@ def make_UJC_hash(args, df):
         # the merge preserves the classification's row order, so a positional paste is
         # correct. Dropping the other four columns (incl. the long per-read isoform IDs)
         # avoids writing millions of discarded values to the temp file.
+        input_classfile = f"{inputPathPrefix}_classification.txt"
+        ujc_txt = f"{outputPathPrefix}tmp_UJC.txt"
         temp_txt = f"{outputPathPrefix}_temp.txt"
         out_txt = f"{outputPathPrefix}_reads_classification.txt"
         merged_df[["jxn_string", "jxnHash"]].to_csv(temp_txt, index = False, sep = "\t")
@@ -391,17 +652,26 @@ def make_UJC_hash(args, df):
         # safe. The merge preserved row order, so line i of the temp file lines up with
         # line i of the classification (headers included). Lines are split on \n only
         # and \r is stripped, matching the old `cat | tr -d '\r'` + `paste` pipeline.
+        # The associated_gene of a novel read (one novelGene_N per read in SQANTI3-QC)
+        # is replaced by the novel gene it belongs to.
+        genes = [None] + [g if isinstance(g, str) else None for g in sample_genes]
         with open(input_classfile, "r", newline = "\n") as _cf, \
              open(temp_txt, "r", newline = "\n") as _tf, \
              open(out_txt, "w", newline = "\n") as _of:
-            for _cl, _tl in zip(_cf, _tf):
-                _of.write(_cl.replace("\r", "").rstrip("\n") + "\t"
-                          + _tl.replace("\r", "").rstrip("\n") + "\n")
+            for i, (_cl, _tl) in enumerate(zip(_cf, _tf)):
+                _cl = _cl.replace("\r", "").rstrip("\n")
+                if i == 0:
+                    gene_col = _cl.split("\t").index("associated_gene")
+                elif genes[i] is not None:
+                    fields = _cl.split("\t")
+                    fields[gene_col] = genes[i]
+                    _cl = "\t".join(fields)
+                _of.write(_cl + "\t" + _tl.replace("\r", "").rstrip("\n") + "\n")
 
         os.remove(ujc_txt)
         os.remove(temp_txt)
 
-    _run_parallel(_one, [row for _, row in df.iterrows()], getattr(args, 'jobs', 1))
+    _run_parallel(_one, rows, jobs)
 
 def main():
     global utilitiesPath
@@ -422,6 +692,17 @@ def main():
         args.refGTF = os.path.abspath(os.path.expanduser(args.refGTF))
     if args.refFasta:
         args.refFasta = os.path.abspath(os.path.expanduser(args.refFasta))
+    # Check the minimap2 arguments and index before running anything
+    try:
+        split_minimap2_args(args.minimap2_args)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(-1)
+    if args.minimap2_index:
+        args.minimap2_index = os.path.abspath(os.path.expanduser(args.minimap2_index))
+        if not os.path.isfile(args.minimap2_index):
+            print(f"ERROR: --minimap2_index {args.minimap2_index} not found", file=sys.stderr)
+            sys.exit(-1)
 
     # Ensure output directory exists
     if not os.path.exists(args.OUTPUT):
@@ -480,7 +761,7 @@ def main():
         pca_tables=args.PCATABLES,
         report=args.report,
         config=config,
-        jobs=args.jobs,
+        jobs=thread_jobs(args),
     )
 
 

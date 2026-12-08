@@ -1,6 +1,8 @@
 import os
 import re
+import sys
 import gzip
+import itertools
 
 
 from collections import defaultdict
@@ -8,12 +10,13 @@ from typing import Dict, Optional
 from Bio import SeqIO #type: ignore
 from Bio.SeqIO.FastaIO import SimpleFastaParser #type: ignore
 from Bio.SeqIO.QualityIO import FastqGeneralIterator #type: ignore
+import pysam #type: ignore
 
 from src.utilities.cupcake.sequence.err_correct_w_genome import err_correct
 from src.utilities.cupcake.sequence.sam_to_gff3 import convert_sam_to_gff3
 
 from src.config import seqid_rex1, seqid_rex2, seqid_fusion
-from src.commands import get_aligner_command, GFFREAD_PROG, run_command, run_td2
+from src.commands import get_aligner_command, GFFREAD_PROG, SAMTOOLS_PROG, run_command, run_td2
 from src.parsers import parse_TD2, parse_corrORF
 from src.module_logging import qc_logger
 
@@ -44,21 +47,77 @@ def uncompressed_size(input_file):
     with gzip.open(input_file, mode="rb") as h:
         return sum(len(block) for block in iter(lambda: h.read(1 << 20), b''))
 
-def read_fasta_fastq(input_fasta):
+def is_alignment_file(input_file):
+    """
+    :return: True if the file is a BAM or SAM file (by its extension)
+    """
+    return input_file.endswith(('.bam', '.sam'))
+
+def has_reference_sequences(alignment_file):
+    """
+    Tell aligned from unaligned reads in a BAM/SAM file: an alignment to a genome lists the genome
+    sequences in its header (@SQ lines), while unaligned reads, such as the BAM files of PacBio, do not.
+
+    :param alignment_file: BAM or SAM file
+    :return: True if the header has @SQ lines
+    :raises SystemExit: if the file cannot be read as BAM/SAM
+    """
+    try:
+        alignment = pysam.AlignmentFile(alignment_file, check_sq=False)
+    except (OSError, ValueError) as e:
+        qc_logger.error(f"{alignment_file} cannot be read as a BAM/SAM file ({e}). Abort!")
+        sys.exit(1)
+    result = alignment.nreferences > 0
+    alignment.close()
+
+    return result
+
+def read_fasta_fastq(input_fasta, with_quality=False):
     """
     Iterate over a FASTA or FASTQ file (autodetected, can be gzipped) without building SeqRecords,
-    which is much faster for large read files. FASTQ qualities are not returned.
+    which is much faster for large read files.
+    A BAM/SAM file of unaligned reads gives the read name and sequence of each primary record.
 
-    :return: generator of (title, sequence); title is the full header line without '>' or '@'
+    :param with_quality: also give the base qualities, as a FASTQ quality string
+    :return: generator of (title, sequence), or of (title, sequence, quality) with with_quality;
+        title is the full header line without '>' or '@', and quality is None if the input has
+        none (FASTA, or QUAL '*' in a BAM/SAM record)
     """
-    open_function = gzip.open if input_fasta.endswith('.gz') else open
-    is_fastq = is_fastq_file(input_fasta)
-    with open_function(input_fasta, mode="rt") as h:
-        if is_fastq:
-            for title, seq, _ in FastqGeneralIterator(h):
-                yield title, seq
-        else:
-            yield from SimpleFastaParser(h)
+    if input_fasta.endswith('.bam'):
+        with pysam.AlignmentFile(input_fasta, check_sq=False) as alignment:
+            for read in alignment:
+                if not (read.is_secondary or read.is_supplementary) and read.query_sequence:
+                    if with_quality:
+                        qualities = read.query_qualities
+                        quality = None if qualities is None else pysam.qualities_to_qualitystring(qualities)
+                        yield read.query_name, read.query_sequence, quality
+                    else:
+                        yield read.query_name, read.query_sequence
+    elif input_fasta.endswith('.sam'):
+        # Read as text: pysam cannot iterate over a SAM file without @SQ lines
+        with open(input_fasta) as h:
+            for line in h:
+                fields = line.rstrip('\n').split('\t', 11)
+                if not line.startswith('@') and not int(fields[1]) & (256 | 2048) and fields[9] != '*':
+                    if with_quality:
+                        yield fields[0], fields[9], fields[10] if fields[10] != '*' else None
+                    else:
+                        yield fields[0], fields[9]
+    else:
+        open_function = gzip.open if input_fasta.endswith('.gz') else open
+        is_fastq = is_fastq_file(input_fasta)
+        with open_function(input_fasta, mode="rt") as h:
+            if is_fastq:
+                for title, seq, quality in FastqGeneralIterator(h):
+                    if with_quality:
+                        yield title, seq, quality
+                    else:
+                        yield title, seq
+            elif with_quality:
+                for title, seq in SimpleFastaParser(h):
+                    yield title, seq, None
+            else:
+                yield from SimpleFastaParser(h)
 
 def find_isoform_id_collisions(input_fasta):
     """
@@ -66,7 +125,7 @@ def find_isoform_id_collisions(input_fasta):
     Duplicated IDs give duplicated isoforms downstream (issue #216), so they must be detected before
     aligning.
 
-    :param input_fasta: fasta or fastq, autodetected. Can be gzipped.
+    :param input_fasta: fasta or fastq, autodetected. Can be gzipped, or a BAM/SAM of unaligned reads.
     :return: dict of (clean ID --> list of original IDs), only for IDs shared by more than one sequence
     """
     originals = defaultdict(list)
@@ -74,7 +133,7 @@ def find_isoform_id_collisions(input_fasta):
         originals[clean_isoform_id(title)].append(title.split()[0])
     return {new_id: ids for new_id, ids in originals.items() if len(ids) > 1}
 
-def rename_isoform_seqids(input_fasta, out_dir):
+def rename_isoform_seqids(input_fasta, out_dir, keep_quality=False):
     """
     Rename input isoform fasta/fastq by extracting the first part of the sequence ID.
 
@@ -83,18 +142,37 @@ def rename_isoform_seqids(input_fasta, out_dir):
     - "PB.1.1|chr1:10-100|xxxxxx" becomes "PB.1.1"
     - "transcript_name some_annotation" becomes "transcript_name"
 
-    :param input_fasta: Could be either fasta or fastq, autodetect. Can be gzipped.
+    :param input_fasta: Could be either fasta or fastq, autodetect. Can be gzipped, or a BAM/SAM of unaligned reads.
     :param out_dir: directory for the output, so nothing is written next to the input (it may be read-only)
-    :return: output fasta (<out_dir>/<input name>.renamed.fasta) with the cleaned up sequence IDs
+    :param keep_quality: if the input has base qualities (FASTQ, or a BAM/SAM with QUAL), write a FASTQ
+        that keeps them, so the aligner copies them to the alignments; otherwise write a FASTA
+    :return: output file (<out_dir>/<input name>.renamed.fasta or .renamed.fastq) with the cleaned up sequence IDs
+    :raises ValueError: if keep_quality and some records have qualities and others do not
     """
     in_name = os.path.basename(input_fasta)
     if in_name.endswith('.gz'):
         in_name = in_name[:-3]
-    out_file = os.path.join(out_dir, os.path.splitext(in_name)[0] + '.renamed.fasta')
+    out_prefix = os.path.join(out_dir, os.path.splitext(in_name)[0] + '.renamed')
 
-    with open(out_file, mode='wt') as f:
-        for title, seq in read_fasta_fastq(input_fasta):
-            f.write(f">{clean_isoform_id(title)}\n{seq}\n")
+    if keep_quality:
+        # The first record tells whether the input has qualities
+        records = read_fasta_fastq(input_fasta, with_quality=True)
+        first = next(records, None)
+        with_quality = first is not None and first[2] is not None
+        out_file = out_prefix + ('.fastq' if with_quality else '.fasta')
+        with open(out_file, mode='wt') as f:
+            for title, seq, quality in itertools.chain([first] if first is not None else [], records):
+                if with_quality and quality is None:
+                    raise ValueError(f"{input_fasta}: {title} has no base qualities, unlike the first record")
+                if with_quality:
+                    f.write(f"@{clean_isoform_id(title)}\n{seq}\n+\n{quality}\n")
+                else:
+                    f.write(f">{clean_isoform_id(title)}\n{seq}\n")
+    else:
+        out_file = out_prefix + '.fasta'
+        with open(out_file, mode='wt') as f:
+            for title, seq in read_fasta_fastq(input_fasta):
+                f.write(f">{clean_isoform_id(title)}\n{seq}\n")
     return out_file
 
 ### Input/Output functions ###
@@ -106,6 +184,31 @@ def get_corr_filenames(outdir, prefix):
     corrORF = corrPathPrefix + "_corrected.faa"
     corrCDS_GTF_GFF = corrPathPrefix + "_corrected.cds.gff3"
     return corrGTF, corrSAM, corrFASTA, corrORF, corrCDS_GTF_GFF
+
+def get_corr_bam_name(outdir, prefix):
+    corrPathPrefix = os.path.abspath(os.path.join(outdir, prefix))
+    return corrPathPrefix + "_corrected.bam"
+
+def sort_and_index_alignment(corrSAM, corrBAM, cpus):
+    """
+    Write the alignments of the isoforms as a BAM sorted by position and indexed, which IGV and
+    IsoQuant read as it is, and remove the SAM: the SAM is only used while SQANTI3 runs.
+    A CSI index is written instead of a BAI index if a genome sequence is too long for BAI (2^29 bp).
+
+    :param corrSAM: corrected SAM file, removed once the BAM is written
+    :param corrBAM: sorted BAM file to write, indexed as <corrBAM>.bai or <corrBAM>.csi
+    :param cpus: threads for samtools
+    """
+    logFile = f"{os.path.dirname(corrBAM)}/logs/samtools_sort.log"
+    cmd = f"{SAMTOOLS_PROG} sort -@ {cpus} -o {corrBAM} {corrSAM}"
+    run_command(cmd, qc_logger, logFile, description="sorting the alignments as BAM")
+    with pysam.AlignmentFile(corrBAM, check_sq=False) as bam:
+        index_option = "-c " if any(length >= 2**29 for length in bam.lengths) else ""
+    logFile = f"{os.path.dirname(corrBAM)}/logs/samtools_index.log"
+    cmd = f"{SAMTOOLS_PROG} index {index_option}-@ {cpus} {corrBAM}"
+    run_command(cmd, qc_logger, logFile, description="indexing the BAM of the alignments")
+    os.remove(corrSAM)
+    qc_logger.info(f"Alignments of the isoforms written to {corrBAM}")
 
 def get_supplementary_name(outdir, prefix):
     corrPathPrefix = os.path.abspath(os.path.join(outdir, prefix))
@@ -154,10 +257,13 @@ def report_unmapped_isoforms(isoforms_fasta, sam_file, out_file):
     Isoforms without a primary alignment are dropped from all SQANTI3 outputs. They are listed here.
     The input FASTA is compared against the SAM instead of looking for unmapped records (flag 4),
     because not every aligner writes unmapped sequences to the SAM.
+    With an aligned BAM/SAM as input (isoforms_fasta None) there is no list of input sequences, so the
+    unmapped records (flag 4) are listed: isoforms that the aligner did not write cannot be reported.
 
     :return: number of unmapped isoforms. out_file is only written if > 0.
     """
     mapped_ids = set()
+    unmapped_records = []
     with open(sam_file) as f:
         for line in f:
             if line.startswith('@'):
@@ -165,9 +271,15 @@ def report_unmapped_isoforms(isoforms_fasta, sam_file, out_file):
             qid, flag, chrom = line.split('\t', 3)[:3]
             if chrom != '*' and not int(flag) & (4 | 256 | 2048):
                 mapped_ids.add(qid)
+            elif isoforms_fasta is None and int(flag) & 4 and not int(flag) & (256 | 2048):
+                seq = line.split('\t', 10)[9]
+                unmapped_records.append((qid, len(seq) if seq != '*' else 'NA'))
 
-    unmapped = [(title.split()[0], len(seq)) for title, seq in read_fasta_fastq(isoforms_fasta)
-                if title.split()[0] not in mapped_ids]
+    if isoforms_fasta is None:
+        unmapped = unmapped_records
+    else:
+        unmapped = [(title.split()[0], len(seq)) for title, seq in read_fasta_fastq(isoforms_fasta)
+                    if title.split()[0] not in mapped_ids]
     if not unmapped:
         return 0
 
@@ -226,13 +338,17 @@ def get_omitted_name(outdir, prefix):
     return omitted_name
 
 def align_isoforms(outdir, corrSAM, cpus, genome, isoforms, aligner_choice,
-                   gmap_index=None, annotation=None):
+                   gmap_index=None, annotation=None, minimap2_preset="splice", minimap2_args="",
+                   minimap2_index=None):
     """
     Clean up the isoform IDs and align the isoforms to the genome as corrSAM,
     unless corrSAM already exists. Returns the file with the cleaned up isoforms.
+    minimap2_preset and minimap2_args set the minimap2 options (--minimap2_preset, --minimap2_args),
+    and minimap2_index is a prebuilt genome index to align with (--minimap2_index).
     """
     qc_logger.info("Cleaning up isoform IDs...")
-    isoforms = rename_isoform_seqids(isoforms, outdir)
+    # minimap2 copies the base qualities of a FASTQ to the alignments; the other aligners get a FASTA
+    isoforms = rename_isoform_seqids(isoforms, outdir, keep_quality=aligner_choice == "minimap2")
     qc_logger.debug(f"Cleaned up isoform fasta file written to: {isoforms}")
 
     if os.path.exists(corrSAM):
@@ -240,9 +356,81 @@ def align_isoforms(outdir, corrSAM, cpus, genome, isoforms, aligner_choice,
     else:
         logFile = f"{os.path.dirname(corrSAM)}/logs/{aligner_choice}_alignment.log"
         cmd = get_aligner_command(aligner_choice, genome, isoforms, annotation,
-                                  outdir,corrSAM, cpus, gmap_index)
+                                  outdir,corrSAM, cpus, gmap_index,
+                                  minimap2_preset=minimap2_preset, minimap2_args=minimap2_args,
+                                  minimap2_index=minimap2_index)
         run_command(cmd,qc_logger, logFile,description="aligning reads")
     return isoforms
+
+def use_aligned_isoforms(corrSAM: str, cpus: int, alignment: str, genome_lengths: dict[str, int],
+                         strand_source: str = "tag") -> None:
+    """
+    Write the isoforms already aligned to the genome (input BAM/SAM) as corrSAM, in place of aligning
+    them, unless corrSAM already exists. The read names are kept as they are in the alignment.
+
+    :param corrSAM: SAM file to write
+    :param cpus: threads for samtools
+    :param alignment: input BAM or SAM file
+    :param genome_lengths: length of each sequence of the reference genome, by name
+    :param strand_source: "tag" or "flag", only used to warn when the alignment has no strand tags
+    :raises SystemExit: if the alignment was not made against the reference genome (see check_alignment_genome)
+    """
+    if os.path.exists(corrSAM):
+        qc_logger.info(f"Aligned SAM {corrSAM} already exists. Using it...")
+    else:
+        qc_logger.info(f"Using the alignments of {alignment} instead of aligning the isoforms")
+        logFile = f"{os.path.dirname(corrSAM)}/logs/samtools_view.log"
+        cmd = f"{SAMTOOLS_PROG} view -h -@ {cpus} -o {corrSAM} {alignment}"
+        run_command(cmd, qc_logger, logFile, description="writing the input alignments as SAM")
+        check_alignment_genome(corrSAM, genome_lengths, strand_source)
+
+def check_alignment_genome(sam_file: str, genome_lengths: dict[str, int], strand_source: str) -> None:
+    """
+    Check that an input alignment was made against the reference genome: the reference sequences of
+    the SAM header (@SQ) that are also in the genome must have the same length, and every aligned
+    record must be on a sequence of the genome. Header sequences without alignments may be missing
+    from the genome (e.g. alternative contigs of a full assembly against a primary assembly).
+    With strand_source "tag", warn once if no spliced alignment has a strand tag (ts or XS).
+
+    :param sam_file: SAM file with header. It is removed if the check fails, so a new run does not use it
+    :param genome_lengths: length of each sequence of the reference genome, by name
+    :param strand_source: "tag" or "flag"
+    :raises SystemExit: if the alignment does not match the genome
+    """
+    wrong_length = []
+    missing = set()
+    spliced = False
+    strand_tag = False
+    with open(sam_file) as f:
+        for line in f:
+            if line.startswith('@SQ'):
+                fields = dict(field.split(':', 1) for field in line.rstrip('\n').split('\t')[1:] if ':' in field)
+                name = fields.get('SN')
+                if name in genome_lengths and int(fields.get('LN', -1)) != genome_lengths[name]:
+                    wrong_length.append(f"{name} ({fields.get('LN')} in the alignment, "
+                                        f"{genome_lengths[name]} in the genome)")
+            elif not line.startswith('@'):
+                raw = line.split('\t', 6)
+                if raw[2] != '*' and raw[2] not in genome_lengths:
+                    missing.add(raw[2])
+                if 'N' in raw[5]:
+                    spliced = True
+                    strand_tag = strand_tag or '\tts:A:' in line or '\tXS:A:' in line
+
+    if wrong_length or missing:
+        os.remove(sam_file)
+        if wrong_length:
+            qc_logger.error(f"{len(wrong_length)} sequences have another length in --refFasta than in the "
+                            f"alignment header: {', '.join(wrong_length[:10])}")
+        if missing:
+            qc_logger.error(f"Isoforms are aligned to {len(missing)} sequences missing from --refFasta: "
+                            f"{', '.join(sorted(missing)[:10])}")
+        qc_logger.error("The input alignment must be made against the genome given with --refFasta. Abort!")
+        sys.exit(1)
+    if strand_source == "tag" and spliced and not strand_tag:
+        qc_logger.warning(f"No spliced alignment in {sam_file} has a strand tag (ts or XS), so the strand "
+                          f"of every isoform comes from the SAM flag. With minimap2, align with -ax splice "
+                          f"(which writes ts) to orient the reads by their splice sites.")
 
 def sequence_correction(
     outdir: str,
@@ -256,10 +444,20 @@ def sequence_correction(
     isoforms: str,
     aligner_choice: str,
     gmap_index: Optional[str] = None,
-    annotation: Optional[str] = None
+    annotation: Optional[str] = None,
+    strand_source: str = "tag",
+    aligned: bool = False,
+    minimap2_preset: str = "splice",
+    minimap2_args: str = "",
+    minimap2_index: Optional[str] = None
     ) -> None:
     """
     Use the reference genome to correct the sequences (unless a pre-corrected GTF is given)
+
+    strand_source: "tag" or "flag", how aligned isoforms are oriented (see BioReaders.transcript_strand)
+    aligned: isoforms is a BAM/SAM with the sequences already aligned to the genome
+    minimap2_preset, minimap2_args, minimap2_index: minimap2 options (--minimap2_preset,
+    --minimap2_args, --minimap2_index)
     """
     qc_logger.info("**** Correcting sequences")
     corrGTF, corrSAM, corrFASTA, _ , _ = get_corr_filenames(outdir, output)
@@ -271,9 +469,14 @@ def sequence_correction(
         qc_logger.info(f"Error corrected FASTA {corrFASTA} already exists. Using it...")
     else:
         qc_logger.info("Correcting fasta")
-        if fasta:
-            isoforms = align_isoforms(outdir, corrSAM, n_cpu, genome, isoforms, aligner_choice,
-                                      gmap_index, annotation)
+        if fasta or aligned:
+            if aligned:
+                genome_lengths = {name: len(record) for name, record in genome_dict.items()}
+                use_aligned_isoforms(corrSAM, n_cpu, isoforms, genome_lengths, strand_source)
+            else:
+                isoforms = align_isoforms(outdir, corrSAM, n_cpu, genome, isoforms, aligner_choice,
+                                          gmap_index, annotation, minimap2_preset, minimap2_args,
+                                          minimap2_index)
 
             # Only primary alignments are used downstream; report the rest (issue #216)
             # Inside a chunk of a parallel run (chunks > 1), the warnings are logged after combining the chunks
@@ -283,18 +486,20 @@ def sequence_correction(
 
             # Isoforms that did not align are dropped from all outputs; report them
             unmapped_file = get_unmapped_name(outdir, output)
-            n_unmapped = report_unmapped_isoforms(isoforms, corrSAM, unmapped_file)
+            n_unmapped = report_unmapped_isoforms(None if aligned else isoforms, corrSAM, unmapped_file)
             warn_unmapped(n_unmapped, unmapped_file, in_chunk=chunks > 1)
 
             # The renamed copy of the input is only needed until here, and it is rebuilt on every run.
             # Remove it: for SQANTI-reads it is a full copy of the reads.
-            os.remove(isoforms)
+            if fasta:
+                os.remove(isoforms)
 
             # error correct the genome (input: corrSAM, output: corrFASTA)
-            err_correct(genome, corrSAM, corrFASTA, genome_dict=genome_dict)
+            err_correct(genome, corrSAM, corrFASTA, genome_dict=genome_dict, strand_source=strand_source)
             qc_logger.debug(f"The corrected fasta file has been written to: {corrFASTA}")
             # convert SAM to GFF --> GTF
-            n_skipped = convert_sam_to_gff3(corrSAM, f'{corrGTF}.tmp', source=os.path.basename(genome).split('.')[0])  # convert SAM to GFF3
+            n_skipped = convert_sam_to_gff3(corrSAM, f'{corrGTF}.tmp', source=os.path.basename(genome).split('.')[0],
+                                            cpus=n_cpu, strand_source=strand_source)  # convert SAM to GFF3
             qc_logger.info(f"Skipped {n_skipped} unmapped SAM records when converting the alignments to GTF.")
         else:
             qc_logger.info("Skipping aligning of sequences because GTF file was provided.")

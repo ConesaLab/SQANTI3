@@ -95,6 +95,20 @@ class TestFindSampleFile:
         with pytest.raises(SystemExit):
             _find_sample_file(str(tmp_path), "sample1", ".fastq", ["sample1"])
 
+    @pytest.mark.parametrize("name", ["sample1.fastq.gz", "sample1.fq",
+                                      "sample1_pass.fq.gz"])
+    def test_gzipped_and_fq_reads(self, tmp_path, name):
+        _touch(tmp_path, name, "sample10.fastq.gz")
+        assert _find_sample_file(
+            str(tmp_path), "sample1", sqanti3_reads.FASTQ_EXTENSIONS,
+            ["sample1", "sample10"]) == str(tmp_path / name)
+
+    def test_plain_and_gzipped_reads_are_ambiguous(self, tmp_path):
+        _touch(tmp_path, "sample1.fastq", "sample1.fastq.gz")
+        with pytest.raises(SystemExit):
+            _find_sample_file(str(tmp_path), "sample1",
+                              sqanti3_reads.FASTQ_EXTENSIONS, ["sample1"])
+
     def test_directories_are_ignored(self, tmp_path):
         (tmp_path / "sample1.fastq").mkdir()
         assert _find_sample_file(
@@ -117,19 +131,62 @@ class TestGetMethodRunSqanti3:
             sqanti_dirs=None, input_dir=str(raw), verbose=False,
             refFasta=str(tmp_path / "genome.fa"),
             refGTF=str(tmp_path / "annotation.gtf"),
-            min_ref_len=0, aligner_choice="minimap2", cpus=1,
-            OUTPUT=str(tmp_path / "out"), sites="ATAC,GCAG,GTAG", chunks=1,
-            jobs=1,
+            min_ref_len=0, aligner_choice="minimap2", strand_source="tag",
+            cpus=1, OUTPUT=str(tmp_path / "out"), sites="ATAC,GCAG,GTAG",
+            chunks=1, jobs=1, minimap2_preset="splice", minimap2_args="",
+            minimap2_index=str(tmp_path / "genome.mmi"),
         )
         df = pd.DataFrame({"sampleID": ["S1", "S10", "S2"],
                            "file_acc": ["sample1", "sample10", "sample2"]})
         captured = []
         monkeypatch.setattr(sqanti3_reads, "sqantiqcPath", str(tmp_path),
                             raising=False)
-        monkeypatch.setattr(sqanti3_reads, "_run_parallel",
-                            lambda func, items, jobs: captured.extend(items))
+        monkeypatch.setattr(sqanti3_reads, "_run_qc_samples",
+                            lambda args, items: captured.extend(items))
         sqanti3_reads.get_method_runSQANTI3(args, df)
         isoforms = [cmd[cmd.index("--isoforms") + 1] for cmd in captured]
         assert isoforms == [str(raw / "sample1.fastq"),
                             str(raw / "sample10.fastq"),
                             str(raw / "sample2.gtf")]
+
+    def test_aligned_reads_preferred_to_fastq(self, tmp_path, monkeypatch):
+        raw = tmp_path / "raw"
+        raw.mkdir()
+        _touch(raw, "sample1.fastq", "sample1.bam", "sample1.bam.bai",
+               "sample2_pass.sam", "sample3.fastq", "sample4_pass.fq.gz")
+        _touch(tmp_path, "genome.fa", "annotation.gtf")
+        args = SimpleNamespace(
+            sqanti_dirs=None, input_dir=str(raw), verbose=False,
+            refFasta=str(tmp_path / "genome.fa"),
+            refGTF=str(tmp_path / "annotation.gtf"),
+            min_ref_len=0, aligner_choice="minimap2", strand_source="flag",
+            cpus=1, OUTPUT=str(tmp_path / "out"), sites="ATAC,GCAG,GTAG",
+            chunks=1, jobs=1, minimap2_preset="splice", minimap2_args="",
+            minimap2_index=str(tmp_path / "genome.mmi"),
+        )
+        df = pd.DataFrame({"sampleID": ["S1", "S2", "S3", "S4"],
+                           "file_acc": ["sample1", "sample2", "sample3", "sample4"]})
+        captured = []
+        # The empty files have no header: take sample1.bam as aligned and sample2_pass.sam as
+        # unaligned reads
+        monkeypatch.setattr(sqanti3_reads, "_needs_alignment",
+                            lambda reads_file: not reads_file.endswith(".bam"))
+        monkeypatch.setattr(sqanti3_reads, "sqantiqcPath", str(tmp_path),
+                            raising=False)
+        monkeypatch.setattr(sqanti3_reads, "_run_qc_samples",
+                            lambda args, items: captured.extend(items))
+        sqanti3_reads.get_method_runSQANTI3(args, df)
+        isoforms = [cmd[cmd.index("--isoforms") + 1] for cmd in captured]
+        assert isoforms == [str(raw / "sample1.bam"),
+                            str(raw / "sample2_pass.sam"),
+                            str(raw / "sample3.fastq"),
+                            str(raw / "sample4_pass.fq.gz")]
+        # Only the fastq files get --fasta; every sample gets the strand source
+        assert ["--fasta" in cmd for cmd in captured] == [False, False, True, True]
+        assert all(cmd[cmd.index("--strand_source") + 1] == "flag"
+                   for cmd in captured)
+        # Only the samples that minimap2 aligns get the minimap2 options and index
+        assert (["--minimap2_preset" in cmd for cmd in captured]
+                == [False, True, True, True])
+        assert (["--minimap2_index" in cmd for cmd in captured]
+                == [False, True, True, True])

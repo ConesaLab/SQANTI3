@@ -4,6 +4,7 @@ import os,copy
 import re
 import tempfile
 import time
+import zlib
 import psutil
 
 from multiprocessing import Process, get_start_method
@@ -15,8 +16,8 @@ from src.qc_computations import classify_fsm, full_length_quantification, proces
 from src.qc_pipeline import run
 from src.parsers import reference_parser
 from src.helpers import (
-    align_isoforms, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, rename_novel_genes, 
-    get_supplementary_name, get_unmapped_name, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
+    align_isoforms, use_aligned_isoforms, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, rename_novel_genes, 
+    get_supplementary_name, get_unmapped_name, get_corr_bam_name, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
 from src.qc_output import (
     cleanup, generate_report, generate_tusco_report, write_classification_output, write_isoform_hits, write_junction_output, write_omitted_isoforms, write_collapsed_GFF_with_CDS)
 from src.module_logging import qc_logger
@@ -33,7 +34,8 @@ def natural_sort_key(s):
 
 def split_fasta_input(isoforms, split_root_dir, chunks):
     """
-    Split a FASTA or FASTQ file into at most `chunks` FASTA files, one per directory in split_root_dir.
+    Split a FASTA or FASTQ file (or a BAM/SAM of unaligned reads) into at most `chunks` FASTA files,
+    one per directory in split_root_dir.
 
     :return: list of (chunk directory, chunk FASTA file)
     """
@@ -41,9 +43,14 @@ def split_fasta_input(isoforms, split_root_dir, chunks):
     # in input order, and a new chunk starts once ~file_size/chunks bytes of input have been read,
     # as in the GTF branch. Chunks are written as FASTA: FASTQ qualities are not used downstream.
     # Gzipped input uses its uncompressed size, so it is split exactly like the decompressed file.
-    file_size = uncompressed_size(isoforms)
+    # A BAM/SAM of unaligned reads is split like the same reads in FASTQ, measured in a first pass.
+    if is_alignment_file(isoforms):
+        is_fastq = True
+        file_size = sum(len(title) + 2 * len(seq) + 6 for title, seq in read_fasta_fastq(isoforms))
+    else:
+        is_fastq = is_fastq_file(isoforms)
+        file_size = uncompressed_size(isoforms)
     target_chunk_bytes = max(1, file_size // chunks + (1 if file_size % chunks else 0))
-    is_fastq = is_fastq_file(isoforms)
 
     split_outs = []
     current_f = None
@@ -68,6 +75,55 @@ def split_fasta_input(isoforms, split_root_dir, chunks):
     if not split_outs:
         qc_logger.error(f"Input file '{isoforms}' contains no sequences.")
         raise ValueError(f"Input file '{isoforms}' contains no sequences.")
+    return split_outs
+
+def split_aligned_input(args, split_root_dir: str, genome_dict: dict | None = None) -> list[tuple[str, str]]:
+    """
+    Split an aligned BAM/SAM input into at most args.chunks SAM files, one per directory in
+    split_root_dir. The input is written as one SAM and checked against the genome once. Each chunk
+    gets the header and all the records of its isoforms as its own corrected SAM, so the chunk uses
+    it instead of aligning. An isoform goes to the chunk given by a hash of its name: its records
+    (primary, secondary, supplementary) need not be adjacent, as in a BAM sorted by position, and no
+    table of all the names is kept in memory. Chunks that get no records are not run.
+
+    :param args: QC arguments (isoforms, output, chunks, cpus, refFasta, strand_source)
+    :param split_root_dir: directory for the chunks
+    :param genome_dict: genome read by read_shared_inputs, or None to read the lengths from refFasta
+    :return: list of (chunk directory, chunk SAM file)
+    :raises ValueError: if the input has no alignment records
+    """
+    if genome_dict is None:
+        genome_lengths = {record.name: len(record) for record in SeqIO.parse(args.refFasta, 'fasta')}
+    else:
+        genome_lengths = {name: len(record) for name, record in genome_dict.items()}
+    # The whole SAM is removed with split_root_dir
+    _, all_sam, _, _, _ = get_corr_filenames(split_root_dir, args.output)
+    use_aligned_isoforms(all_sam, args.cpus, args.isoforms, genome_lengths, args.strand_source)
+
+    chunk_outs = []
+    for i in range(args.chunks):
+        chunk_dir = os.path.abspath(os.path.join(split_root_dir, str(i)))
+        os.makedirs(chunk_dir, exist_ok=True)
+        chunk_outs.append((chunk_dir, get_corr_filenames(chunk_dir, args.output)[1]))
+    n_records = [0] * args.chunks
+    split_sams = [open(chunk_sam, 'w') for _, chunk_sam in chunk_outs]
+    with open(all_sam) as h:
+        for line in h:
+            if line.startswith('@'):
+                for f in split_sams:
+                    f.write(line)
+            else:
+                i = zlib.crc32(line.split('\t', 1)[0].encode()) % args.chunks
+                split_sams[i].write(line)
+                n_records[i] += 1
+    for f in split_sams:
+        f.close()
+
+    split_outs = [out for out, n in zip(chunk_outs, n_records) if n > 0]
+    if not split_outs:
+        qc_logger.error(f"Input file '{args.isoforms}' contains no alignments.")
+        raise ValueError(f"Input file '{args.isoforms}' contains no alignments.")
+
     return split_outs
 
 # Root, limit, usage and file-cache names of each cgroup memory layout
@@ -158,6 +214,62 @@ def chunk_cpu_plan(cpus, n_chunks, available_cpus):
     max_workers = max(1, min(budget, n_chunks))
     return max_workers, max(1, budget // max_workers)
 
+def available_cpu_count():
+    """
+    Number of CPUs this process may use: those of its affinity mask (a SLURM
+    allocation, a container limited with --cpuset-cpus, taskset...) when the
+    system tells it, or else every CPU of the machine.
+    """
+    if hasattr(os, 'sched_getaffinity'):
+        result = len(os.sched_getaffinity(0))
+    else:
+        result = psutil.cpu_count(logical=True) or 1
+    return result
+
+def run_workers(workers, max_workers, shared_inputs):
+    """
+    Run each worker in its own process, at most max_workers at the same time,
+    starting a new one only while the memory in use, against the job's limit
+    when there is one, stays below 85 % (or when none is running).
+
+    :param workers: list of (label, function, arguments) to run as function(*arguments)
+    :param max_workers: number of workers that may run at the same time (at least 1)
+    :param shared_inputs: whether the workers share inputs already read by this
+                          process (forked workers); otherwise each reads its own
+                          and the launches are spaced to let memory settle
+    :raises RuntimeError: if any worker ends with a non-zero exit code
+    """
+    pending = list(workers)
+    active = []
+    launched = []
+    while pending or active:
+        active = [(label, p) for label, p in active if p.is_alive()]
+        mem_percent = memory_use_percent()
+        can_launch_mem = mem_percent < 85 or len(active) == 0
+        if pending and len(active) < max_workers and can_launch_mem:
+            label, target, target_args = pending.pop(0)
+            qc_logger.info(f"Launching worker on {label} (Active workers: {len(active)+1}, "
+                           f"Mem usage: {mem_percent}%)")
+            p = Process(target=target, args=target_args)
+            p.start()
+            active.append((label, p))
+            launched.append((label, p))
+            # Brief pause to let memory initialize before spawning another worker.
+            # Only a worker that reads its own genome and reference needs it
+            if not shared_inputs:
+                time.sleep(2)
+        else:
+            # Wait for resources to free up: until a worker ends, checking
+            # again at least every second
+            wait([p.sentinel for _, p in active], timeout=1)
+    failed = []
+    for label, p in launched:
+        p.join()
+        if p.exitcode != 0:
+            failed.append(label)
+    if failed:
+        raise RuntimeError(f"These runs failed: {', '.join(failed)}. See their logs.")
+
 def read_shared_inputs(args):
     """
     Read the genome and parse the reference annotation once for all the chunks.
@@ -184,7 +296,7 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
     else:
         os.makedirs(SPLIT_ROOT_DIR)
 
-    if not args.fasta:
+    if not (args.fasta or args.aligned):
         file_size = os.path.getsize(args.isoforms)
         target_chunk_bytes = max(1, file_size // args.chunks + (1 if file_size % args.chunks else 0))
 
@@ -240,7 +352,7 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
         if not has_primary_feature:
             qc_logger.warning(f"No primary features (e.g., transcript, mRNA) detected in '{args.isoforms}'. SQANTI3 might fail to process this file correctly.")
 
-    else:
+    elif args.fasta:
         split_outs = split_fasta_input(args.isoforms, SPLIT_ROOT_DIR, args.chunks)
         # Align all the sequences at once, as a run without chunks does: an aligner per chunk builds its
         # own genome index, and they all run at the same time. Each chunk gets the alignments of its
@@ -248,18 +360,20 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
         _, all_sam, _, _, _ = get_corr_filenames(SPLIT_ROOT_DIR, args.output)
         renamed_isoforms = align_isoforms(SPLIT_ROOT_DIR, all_sam, args.cpus, args.refFasta,
                                           args.isoforms, args.aligner_choice,
-                                          args.gmap_index, args.refGTF)
+                                          args.gmap_index, args.refGTF,
+                                          args.minimap2_preset, args.minimap2_args,
+                                          args.minimap2_index)
         # Chunk of every cleaned up isoform ID: the chunks and the renamed file keep the input order
         chunk_sizes = []
         for _, chunk_file in split_outs:
             with open(chunk_file) as h:
                 chunk_sizes.append(sum(line.startswith('>') for line in h))
         chunk_of_isoform = {}
-        with open(renamed_isoforms) as h:
-            isoform_ids = (line[1:].rstrip('\n') for line in h if line.startswith('>'))
-            for i, size in enumerate(chunk_sizes):
-                for _ in range(size):
-                    chunk_of_isoform[next(isoform_ids)] = i
+        # The renamed file is a FASTQ when it keeps the base qualities
+        isoform_ids = (title for title, _ in read_fasta_fastq(renamed_isoforms))
+        for i, size in enumerate(chunk_sizes):
+            for _ in range(size):
+                chunk_of_isoform[next(isoform_ids)] = i
         # Every chunk gets the SAM header and the alignments of its isoforms
         split_sams = [open(get_corr_filenames(d, args.output)[1], 'w') for d, _ in split_outs]
         with open(all_sam) as h:
@@ -272,62 +386,24 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
         for f in split_sams:
             f.close()
 
-    pools = []
-    
+    else:
+        split_outs = split_aligned_input(args, SPLIT_ROOT_DIR, genome_dict)
+
     # -t is the CPU budget of the whole run, and only the CPUs this process
     # may use count, such as a SLURM allocation, not every CPU of the machine
-    if hasattr(os, 'sched_getaffinity'):
-        available_cpus = len(os.sched_getaffinity(0))
-    else:
-        available_cpus = psutil.cpu_count(logical=True) or 1
-    max_workers, chunk_cpus = chunk_cpu_plan(args.cpus, len(split_outs), available_cpus)
+    max_workers, chunk_cpus = chunk_cpu_plan(args.cpus, len(split_outs), available_cpu_count())
     qc_logger.info(f"Running up to {max_workers} chunks at the same time with {chunk_cpus} CPUs each")
 
-    pending_tasks = list(enumerate(split_outs))
-    active_processes = []
-
-    while pending_tasks or active_processes:
-        # Keep only alive processes
-        active_processes = [p for p in active_processes if p.is_alive()]
-        
-        # Check memory, against the job's limit when there is one. We need to
-        # reserve some overhead (e.g., >15% free memory) for each new chunk
-        mem_percent = memory_use_percent()
-        can_launch_mem = mem_percent < 85  or len(active_processes) == 0
-        
-        # max_workers is at least 1, so a worker can always start when none is running
-        can_launch_cpu = len(active_processes) < max_workers
-
-        # Launch next chunk if resources are safe
-        if pending_tasks and can_launch_cpu and can_launch_mem:
-            i, (d, x) = pending_tasks.pop(0)
-            qc_logger.info(f"Launching worker on {x} (Active workers: {len(active_processes)+1}, Mem usage: {mem_percent}%)")
-            
-            args2 = copy.deepcopy(args)
-            args2.isoforms = x
-            args2.novel_gene_prefix = str(i)
-            args2.dir = d
-            args2.report = 'skip'
-            args2.cpus = chunk_cpus
-            
-            p = Process(target=run, args=(args2, genome_dict, reference))
-            p.start()
-            
-            active_processes.append(p)
-            pools.append(p)
-            
-            # Brief pause to let memory initialize before spawning another chunk.
-            # Only a worker that reads its own genome and reference needs it;
-            # forked workers share those of this process
-            if genome_dict is None:
-                time.sleep(2)
-        else:
-            # Wait for resources to free up: until a worker ends, checking
-            # again at least every second
-            wait([p.sentinel for p in active_processes], timeout=1)
-
-    for p in pools:
-        p.join()
+    workers = []
+    for i, (d, x) in enumerate(split_outs):
+        args2 = copy.deepcopy(args)
+        args2.isoforms = x
+        args2.novel_gene_prefix = str(i)
+        args2.dir = d
+        args2.report = 'skip'
+        args2.cpus = chunk_cpus
+        workers.append((f"chunk {x}", run, (args2, genome_dict, reference)))
+    run_workers(workers, max_workers, shared_inputs=genome_dict is not None)
     return [d for (d,x) in split_outs]
 
 def concat_tables(in_files, out_file):
@@ -367,9 +443,9 @@ def concat_sams(in_files, out_file):
 
 def combine_alignment_outputs(args, split_dirs):
     """
-    Combine the outputs of the alignment step of each chunk (only produced with FASTA/FASTQ input):
-    corrected SAM, indels table, supplementary alignments report and unmapped isoforms list.
-    Without this, they are lost when the split directories are removed.
+    Combine the outputs of the alignment step of each chunk (only produced with FASTA/FASTQ or BAM/SAM input):
+    corrected alignments (as a sorted, indexed BAM), indels table, supplementary alignments report and
+    unmapped isoforms list. Without this, they are lost when the split directories are removed.
     """
     _, corrSAM, _, _, _ = get_corr_filenames(args.dir, args.output)
     split_sams = [get_corr_filenames(d, args.output)[1] for d in split_dirs]
@@ -383,6 +459,7 @@ def combine_alignment_outputs(args, split_dirs):
         # Same naming as calc_indels_from_sam: <corrected SAM without extension>_indels.txt
         return os.path.splitext(sam)[0] + "_indels.txt"
     concat_tables([indels_name(sam) for sam in split_sams], indels_name(corrSAM))
+    sort_and_index_alignment(corrSAM, get_corr_bam_name(args.dir, args.output), args.cpus)
 
     # Same warnings as a run without chunks, now with the final paths (the chunks only log a debug line)
     supplementary_file = get_supplementary_name(args.dir, args.output)
@@ -398,8 +475,8 @@ def combine_alignment_outputs(args, split_dirs):
 
 def combine_split_runs(args, split_dirs, genome_dict=None):
     """
-    Combine .faa, .fasta, .gtf, .classification.txt, .junctions.txt and, with FASTA/FASTQ input,
-    the alignment outputs (.sam, indels, supplementary alignments, unmapped isoforms).
+    Combine .faa, .fasta, .gtf, .classification.txt, .junctions.txt and, with FASTA/FASTQ or BAM/SAM input,
+    the alignment outputs (.bam, indels, supplementary alignments, unmapped isoforms).
     Then write out the PDF report
     """
     corrGTF, _, corrFASTA, corrORF , corrCDS_GTF_GFF = get_corr_filenames(args.dir, args.output)
@@ -455,7 +532,7 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     f_gtf.close()
     f_junc_temp.close()
 
-    if args.fasta:
+    if args.fasta or args.aligned:
         combine_alignment_outputs(args, split_dirs)
 
     # Fix novel genes and classify FSM

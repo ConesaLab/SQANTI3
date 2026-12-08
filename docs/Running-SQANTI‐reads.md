@@ -37,7 +37,7 @@ To run SQANTI-reads in _fast_ mode, you must first, run SQANTI3-QC on all your s
 
 We recommend using _fast_ mode, this ensures you can easily parallelize your work and have more control over mapping parameters. The usual reads pre-processing pipelines for ONT and PacBio to run SQANTI-reads include:  
 - For ONT: Running pychopper to strand the reads, remove primers and polyA tails.  
-- For PacBio: Running lima and refine from IsoSeq pipeline, and ```bamtools convert -format fastq -in fl.bam``` to transform PacBio FL bams into fastq files for mapping.  
+- For PacBio: Running lima and refine from IsoSeq pipeline. The resulting unaligned FL BAM files can be given to SQANTI3-QC and SQANTI-reads as they are, with no need to convert them to FASTQ.  
 - Common next steps: mapping with minimap2, transforming to gtf using spliced_bam2gff and running SQANTI3-QC.
 
 **Directory layout SQANTI-reads expects.** Under the `--sqanti_dirs` folder, each sample's SQANTI3-QC output must live in a sub-directory named exactly as its `file_acc`, and the files inside must be prefixed with that sample's `sampleID`. For the first design row (`wtc11_PBcDNA` / `ENCFF003QZT`):
@@ -63,11 +63,14 @@ python sqanti3_reads.py --design design.csv --refGTF hg38.ensGene.gtf --sqanti_d
 ```
   
 ### SQANTI-reads (minimum) _simple_ mode.  
-In the _simple_ mode, SQANTI-reads takes as (minimum) input a design CSV file with a column **sampleID** that includes the names of the samples (as we want them to be represented in the output), and a column **file_acc** with the name of the FASTQ or GTF/GFF files. It also requires the reference genome fasta, and reference annotation gtf.
+In the _simple_ mode, SQANTI-reads takes as (minimum) input a design CSV file with a column **sampleID** that includes the names of the samples (as we want them to be represented in the output), and a column **file_acc** with the name of the FASTQ, BAM/SAM or GTF/GFF files. It also requires the reference genome fasta, and reference annotation gtf.
 
-When running in _simple_ mode, it will call SQANTI3-QC pipeline sequentially for each sample to:  
-- If FASTQ files were inputted, call SQANTI3-QC and first map using minimap2 (by default, but can be changed to uLTRA), and second transform to GTF for isoform classification.  
+When running in _simple_ mode, it will call SQANTI3-QC pipeline for each sample to:  
+- If FASTQ files (plain or gzipped) or unaligned BAM files (such as PacBio FL BAMs, without `@SQ` header lines) were inputted, call SQANTI3-QC and first map using minimap2 (by default, but can be changed to uLTRA; the minimap2 options can be changed with `--minimap2_preset` and `--minimap2_args`, e.g. `--minimap2_args='-ub'` for ONT reads of unknown orientation, see [minimap2 options](Running-SQANTI3-Quality-Control.md)), and second transform to GTF for isoform classification.  
+- If BAM/SAM files with the reads already aligned to the genome were inputted, call SQANTI3-QC with them instead of mapping (see [BAM/SAM input](Running-SQANTI3-Quality-Control.md)). If a sample has both a BAM/SAM and a FASTQ file, the BAM/SAM is used. The strand of each read is taken as set by `--strand_source` (default `tag`: the `ts` tag of minimap2 `-ax splice`).
 - If GTF files were inputted, it will call SQANTI3-QC directly for isoform classification.  
+
+`-t/--cpus` is the CPU budget of the whole run, limited to the CPUs the process may use (for example, its SLURM allocation or the CPUs a workflow manager gives the task). By default (`-j auto`) as many samples as CPUs run at the same time, up to the number of samples, and each gets an equal share of the budget; with `-n auto` (default) each sample is split in as many chunks as CPUs it gets, so that the CPUs are used even when there are fewer samples than CPUs. A number given to `-j` caps the samples at once, and a number given to `-n` sets the chunks of every sample. A new sample starts only while the memory in use (that of the job, when it has a limit) stays below 85 %. On Linux, the genome is read and the reference annotation parsed once for all the samples, which share them in memory. The per-sample SQANTI3-QC report is not made, since the SQANTI-reads report covers all the samples. When two or more samples are aligned with minimap2, the genome index is built only once, in the output directory, shared by all of them and removed at the end; a prebuilt index can be given with `--minimap2_index`.
   
 Once the SQANTI3-QC pipeline is run within SQANTI-reads, it will automatically fill two columns in the design CSV file, **classification_file** and **junction_file**. These columns will include the names of the files generated for each **sampleID**. Each of these generated classification and junction files, will be stored within one sub-directory per sample, named as the **file_acc**. Next, it will calculate all the SQANTI-reads metrics. Finally, it will generate the plots and tables summarizing the metrics results.
 
@@ -86,7 +89,7 @@ Example run:
 python sqanti3_reads.py --design design.csv --refGTF hg38.ensGene.gtf --refFasta hg38.fa
 ```
 
-Fastq files are named {file_acc}\*.fastq (e.g. ENCFF003QZT_PB.fastq) and are stored in the current directory.
+Fastq files are named {file_acc}\*.fastq, {file_acc}\*.fq or the same with `.gz` (e.g. ENCFF003QZT_PB.fastq.gz), BAM/SAM files {file_acc}\*.bam or {file_acc}\*.sam, and they are stored in the current directory (or in `--raw_data_dir`).
 
 As in _fast_ mode, you can add extra design columns (e.g. `platform`, `age`) and pass `--factor <column>` to facet the plots, and `--report {pdf,html,both}` to choose the report format.
 
@@ -113,7 +116,11 @@ usage: sqanti3_reads.py [-h] [--refFasta REFFASTA] --refGTF REFGTF -de
                         [--config CONFIG] [--all_tables] [--pca_tables]
                         [--min_ref_len MIN_REF_LEN] [-ge ANNOTEXP]
                         [-je JXNEXP] [-pc PERCCOV] [-pj PERCMAXJXN]
-                        [--aligner_choice {minimap2,uLTRA}] [-s SITES]
+                        [--aligner_choice {minimap2,uLTRA}]
+                        [--minimap2_preset {splice,splice:hq}]
+                        [--minimap2_args MINIMAP2_ARGS]
+                        [--minimap2_index MINIMAP2_INDEX]
+                        [--strand_source {tag,flag}] [-s SITES]
                         [--skip_hash] [-f INFACTOR] [-fl FACTORLVL]
                         [--skip_plots] [-t CPUS] [-n CHUNKS] [-j JOBS]
                         [--force_id_ignore] [--verbose] [-v]
@@ -179,6 +186,30 @@ Filtering options:
 Analysis options:
   --aligner_choice {minimap2,uLTRA}
                         Default: minimap2
+  --minimap2_preset {splice,splice:hq}
+                        minimap2 preset given to SQANTI3-QC: 'splice' for
+                        noisy long reads (ONT, PacBio CLR), 'splice:hq' for
+                        accurate ones (PacBio HiFi/CCS). Default: splice
+  --minimap2_args MINIMAP2_ARGS
+                        Extra minimap2 arguments given to SQANTI3-QC, added
+                        after the default ones (--secondary=no -C5 -uf -G
+                        2000000) so they can change them, e.g.
+                        --minimap2_args='-ub --junc-bed introns.bed' for reads
+                        of unknown orientation and annotated introns. Write it
+                        with '=' and quotes, as the value starts with '-'. -t,
+                        -o, -d, -x, -c and --paf-no-hit are not allowed
+  --minimap2_index MINIMAP2_INDEX
+                        minimap2 index (.mmi) of --refFasta, built with the
+                        same preset and arguments (e.g. minimap2 -x splice -d
+                        genome.mmi genome.fa), shared by the samples to align.
+                        Without it, the index is built once in the output
+                        directory when two or more samples are aligned, and
+                        removed at the end. Default: None
+  --strand_source {tag,flag}
+                        Strand given to each aligned read in SQANTI3-QC: 'tag'
+                        uses the transcript strand tag (ts from minimap2, XS
+                        from other aligners) and the SAM flag when there is no
+                        tag; 'flag' always uses the SAM flag. Default: tag
   -s SITES, --sites SITES
                         Set of splice sites to be considered as canonical
                         (comma-separated list of splice sites). Default:
@@ -197,15 +228,20 @@ Visualization options:
   --skip_plots          Skip the plotting step
 
 Performance options:
-  -t CPUS, --cpus CPUS  Number of threads used during alignment by aligners.
-                        Default: 10
+  -t CPUS, --cpus CPUS  Number of CPUs of the whole run, limited to those the
+                        process may use (e.g. its SLURM allocation). They are
+                        shared among the samples processed at the same time
+                        and the chunks of each sample. Default: 10
   -n CHUNKS, --chunks CHUNKS
-                        Number of chunks to split SQANTI3 analysis in for
-                        speed up. Default: 1
-  -j JOBS, --jobs JOBS  Number of samples to process in parallel (UJC hashing,
-                        and per-sample SQANTI3-QC in simple mode). Note: each
-                        parallel QC job still uses --cpus alignment threads, so
-                        peak cores ~= jobs*cpus. Default: 1 (serial)
+                        Number of chunks to split the SQANTI3-QC of each
+                        sample in. auto: as many as CPUs the sample gets, so
+                        that all the CPUs are used when there are fewer
+                        samples than CPUs. Default: auto
+  -j JOBS, --jobs JOBS  Maximum number of samples processed at the same time
+                        (per-sample SQANTI3-QC and UJC hashing). auto: as many
+                        as CPUs, up to the number of samples. A new sample
+                        starts only while memory use stays below 85%. Default:
+                        auto
 
 Optional arguments:
   --verbose             If verbose is run, it will print all steps, by default
@@ -222,8 +258,10 @@ The following output files are generated after running it:
 ### Modified input files
 
 New reads_classification.txt files will be generated, including all columns from the original files plus two additional columns:
-- jxn_string: includes the unique junction chain string as ```chromosome_strand_junction1_junction2_junctionN```. Monoexons are coded as ```chromosome_strand_monoexon_readID```.
+- jxn_string: includes the unique junction chain string as ```chromosome_strand_junction1_junction2_junctionN```. Monoexons matching a reference transcript are coded as ```chromosome_strand_monoexon_transcript_category```, monoexons of a novel gene as ```chromosome_strand_monoexon_gene_category```, and other novel monoexons by their span, ```chromosome_strand_start_end_monoexon_category```.
 - jxnHash: includes the hashing of the jxn_string for easier work in next steps.
+
+SQANTI3 names every intergenic or genic_intron read as its own novel gene (`novelGene_N`). In the reads_classification files, these reads are instead grouped into novel genes: two reads belong to the same gene when their exons overlap by at least 1 bp on the same chromosome and strand, directly or through other reads, pooling the reads of all the samples. The `associated_gene` of these reads becomes ```novelGene_chromosome_strand_start_end```, the outermost exon bounds of the gene, so the same novel gene has the same name in every sample and all its monoexonic reads are one UJC. The names depend on the samples of the run.
 
 The design file will be modified to include all initial columns (e.g. sampleID, file_acc, platform, age, sex) and two additional columns:
 

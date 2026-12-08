@@ -6,7 +6,7 @@ def qc_argparse():
                                  exit_on_error=True)
     # Required arguments
     apr = ap.add_argument_group("Required arguments")
-    apr.add_argument('--isoforms',  required= True,help='Isoforms (FASTA/FASTQ) or GTF format. It is recommended to provide them in GTF format, but if it is needed to map the sequences to the genome use a FASTA/FASTQ file with the --fasta option.')
+    apr.add_argument('--isoforms',  required= True,help='Isoforms (FASTA/FASTQ) or GTF format. It is recommended to provide them in GTF format, but if it is needed to map the sequences to the genome use a FASTA/FASTQ file with the --fasta option. Sequences already aligned to the reference genome can be given as a BAM/SAM file (.bam or .sam), which is used instead of aligning them. A BAM/SAM file without @SQ header lines (e.g. PacBio reads) is taken as unaligned sequences, which are aligned.')
     apr.add_argument('--refGTF',  required= True, help='Reference annotation file (GTF format)')
     apr.add_argument('--refFasta',  required=True, help='Reference genome (Fasta format)')
 
@@ -23,6 +23,10 @@ def qc_argparse():
     apa = ap.add_argument_group("Aligner and mapping options")
     apa.add_argument("--aligner_choice", choices=['minimap2', 'deSALT', 'gmap', "uLTRA"], default='minimap2', help="Select your aligner of choice: minimap2, deSALT, gmap, uLTRA (default: %(default)s)")
     apa.add_argument('-x','--gmap_index', help='Path and prefix of the reference index created by gmap_build. Mandatory if using GMAP .')
+    apa.add_argument("--strand_source", choices=['tag', 'flag'], default='tag', help="Strand given to each aligned isoform: 'tag' uses the transcript strand tag (ts from minimap2, XS from other aligners) and the SAM flag when there is no tag; 'flag' always uses the SAM flag (default: %(default)s)")
+    apa.add_argument("--minimap2_preset", choices=['splice', 'splice:hq'], default='splice', help="minimap2 preset: 'splice' for noisy long reads (ONT, PacBio CLR), 'splice:hq' for accurate ones (PacBio HiFi/CCS) (default: %(default)s)")
+    apa.add_argument("--minimap2_args", default='', help="Extra minimap2 arguments, added after the default ones (--secondary=no -C5 -uf -G 2000000) so they can change them, e.g. --minimap2_args='-ub --junc-bed introns.bed' for reads of unknown orientation and annotated introns. Write it with '=' and quotes, as the value starts with '-'. -t, -o, -d, -x, -c and --paf-no-hit are not allowed")
+    apa.add_argument("--minimap2_index", default=None, help="minimap2 index (.mmi) of --refFasta, used instead of it to align, so it is not built again in each run. Build it with the same preset and arguments, e.g. minimap2 -x splice -d genome.mmi genome.fa (--refFasta is still needed for the rest of the steps)")
 
     # ORF prediction
     apo = ap.add_argument_group("ORF prediction")

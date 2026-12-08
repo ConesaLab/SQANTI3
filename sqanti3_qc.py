@@ -17,10 +17,17 @@ from src.logging_config import qc_art, art_logger
 from src.module_logging import qc_logger, update_logger
 from src.write_parameters import write_qc_parameters
 
-def main():
-    global qc_logger
-    art_logger.info(qc_art())
-    args = qc_argparse().parse_args()
+def run_qc(args, genome_dict=None, reference=None):
+    """
+    Run SQANTI3-QC with parsed arguments. SQANTI-reads calls it in a forked
+    process for each sample, with the genome and the parsed reference annotation
+    it read once for all of them.
+
+    :param args: arguments parsed by qc_argparse
+    :param genome_dict: genome read by read_shared_inputs, or None to read it here
+    :param reference: reference annotation parsed by read_shared_inputs, or None
+                      to parse it here
+    """
     update_logger(qc_logger,args.dir,"qc",args.log_level)
 
     # Check if the output directory exists, if not create it
@@ -34,11 +41,12 @@ def main():
     qc_logger.info(f"Initialising QC pipeline.")
     
     if args.chunks == 1:
-        run(args)
+        run(args, genome_dict, reference)
 
     else:
         SPLIT_ROOT_DIR = get_split_dir(args.dir,args.output)
-        genome_dict, reference = read_shared_inputs(args)
+        if genome_dict is None:
+            genome_dict, reference = read_shared_inputs(args)
         split_dirs = split_input_run(args, SPLIT_ROOT_DIR, genome_dict, reference)
         qc_logger.info("Split runs completed. Merging results...")
         combine_split_runs(args,split_dirs,genome_dict)
@@ -51,6 +59,11 @@ def main():
         corrGTF, _, _, _ , _ = get_corr_filenames(args.dir,args.output)
         outputClassPath, outputJuncPath = get_class_junc_filenames(args.dir,args.output)
         run_isoAnnotLite(corrGTF, outputClassPath, outputJuncPath, args.output, args.gff3)
+
+def main():
+    art_logger.info(qc_art())
+    args = qc_argparse().parse_args()
+    run_qc(args)
 
 if __name__ == "__main__":
     main()

@@ -60,7 +60,9 @@ The SQANTI3 quality control script accepts the following arguments:
 ```bash
 usage: sqanti3_qc.py [-h] --isoforms ISOFORMS --refGTF REFGTF --refFasta REFFASTA [--min_ref_len MIN_REF_LEN] [--fasta]
                      [--genename] [--novel_gene_prefix NOVEL_GENE_PREFIX] [-s SITES] [-w WINDOW]
-                     [--aligner_choice {minimap2,deSALT,gmap,uLTRA}] [-x GMAP_INDEX] [--include_ORF] [--orf_input ORF_INPUT]
+                     [--aligner_choice {minimap2,deSALT,gmap,uLTRA}] [-x GMAP_INDEX] [--strand_source {tag,flag}]
+                     [--minimap2_preset {splice,splice:hq}] [--minimap2_args MINIMAP2_ARGS]
+                     [--minimap2_index MINIMAP2_INDEX] [--include_ORF] [--orf_input ORF_INPUT]
                      [--psauron_threshold PSAURON_THRESHOLD] [--short_reads SHORT_READS] [--SR_bam SR_BAM]
                      [--CAGE_peak CAGE_PEAK] [--polyA_motif_list POLYA_MOTIF_LIST] [--polyA_peak POLYA_PEAK]
                      [--phyloP_bed PHYLOP_BED] [-e EXPRESSION] [-c COVERAGE] [-fl FL_COUNT] [--counts_design COUNTS_DESIGN] [--min_expression MIN_EXPRESSION] [--isoAnnotLite] [--gff3 GFF3]
@@ -81,6 +83,9 @@ options:
 Required arguments:
   --isoforms ISOFORMS   Isoforms (FASTA/FASTQ) or GTF format. It is recommended to provide them in GTF format, but if it is
                         needed to map the sequences to the genome use a FASTA/FASTQ file with the --fasta option.
+                        Sequences already aligned to the reference genome can be given as a BAM/SAM file (.bam or
+                        .sam), which is used instead of aligning them. A BAM/SAM file without @SQ header lines
+                        (e.g. PacBio reads) is taken as unaligned sequences, which are aligned.
   --refGTF REFGTF       Reference annotation file (GTF format)
   --refFasta REFFASTA   Reference genome (Fasta format)
 
@@ -101,6 +106,21 @@ Aligner and mapping options:
                         Select your aligner of choice: minimap2, deSALT, gmap, uLTRA (default: minimap2)
   -x GMAP_INDEX, --gmap_index GMAP_INDEX
                         Path and prefix of the reference index created by gmap_build. Mandatory if using GMAP .
+  --strand_source {tag,flag}
+                        Strand given to each aligned isoform: 'tag' uses the transcript strand tag (ts from minimap2, XS from
+                        other aligners) and the SAM flag when there is no tag; 'flag' always uses the SAM flag (default: tag)
+  --minimap2_preset {splice,splice:hq}
+                        minimap2 preset: 'splice' for noisy long reads (ONT, PacBio CLR), 'splice:hq' for accurate ones
+                        (PacBio HiFi/CCS) (default: splice)
+  --minimap2_args MINIMAP2_ARGS
+                        Extra minimap2 arguments, added after the default ones (--secondary=no -C5 -uf -G 2000000) so they
+                        can change them, e.g. --minimap2_args='-ub --junc-bed introns.bed' for reads of unknown orientation
+                        and annotated introns. Write it with '=' and quotes, as the value starts with '-'. -t, -o, -d, -x,
+                        -c and --paf-no-hit are not allowed
+  --minimap2_index MINIMAP2_INDEX
+                        minimap2 index (.mmi) of --refFasta, used instead of it to align, so it is not built again in each
+                        run. Build it with the same preset and arguments, e.g. minimap2 -x splice -d genome.mmi genome.fa
+                        (--refFasta is still needed for the rest of the steps)
 
 ORF prediction:
   --include_ORF         Include ORF prediction.
@@ -183,12 +203,17 @@ Optional arguments:
 
 These are the minimal files that you will need to run SQANTI3 QC:
 
-*   **Long read-defined transcriptome**. It can be obtained after processing data from any of the available Third Generation Sequencing technologies like Iso-Seq (PacBio) or Oxford Nanopore (ONT). SQANTI3 is compatible with the output of any long read-based transcriptome building pipeline, such as IsoSeq3, TALON, or FLAIR. SQANTI3 accepts it in several formats such as FASTA, FASTQ and GTF:
+*   **Long read-defined transcriptome**. It can be obtained after processing data from any of the available Third Generation Sequencing technologies like Iso-Seq (PacBio) or Oxford Nanopore (ONT). SQANTI3 is compatible with the output of any long read-based transcriptome building pipeline, such as IsoSeq3, TALON, or FLAIR. SQANTI3 accepts it in several formats such as FASTA, FASTQ, GTF and BAM/SAM:
 
     - **GTF (default)**: by default, SQANTI3 expects the transcriptome to be provided as a GTF file, and we recommend to stick to this format if your transcriptome construction pipeline allows it.
-    - **FASTA/FASTQ**: if you provide your transcript sequences in FASTA or FASTQ format, you will also need to supply the `--fasta` option. In this case, a mapping step will be initially performed. SQANTI3 currently supports minimap2 (default), uLTRA, deSALT and GMAP for mapping. To select a mapper, just supply the name to the `--aligner_choice` argument. The file can also be compressed with gzip (`.fasta.gz`, `.fa.gz`, `.fastq.gz` or `.fq.gz`), and there is no need to decompress it first.
+    - **FASTA/FASTQ**: if you provide your transcript sequences in FASTA or FASTQ format, you will also need to supply the `--fasta` option. In this case, a mapping step will be initially performed. SQANTI3 currently supports minimap2 (default), uLTRA, deSALT and GMAP for mapping. To select a mapper, just supply the name to the `--aligner_choice` argument. The file can also be compressed with gzip (`.fasta.gz`, `.fa.gz`, `.fastq.gz` or `.fq.gz`), and there is no need to decompress it first. Unaligned reads in a BAM or SAM file, such as the BAM files of PacBio, are also accepted: SQANTI3 recognises them because their header has no `@SQ` lines, and aligns them like a FASTQ file.
 
         minimap2 and GMAP accept introns of up to 2 Mb (minimap2 `-G 2000000`), so transcripts with very long introns are aligned in one piece. When an isoform still has supplementary or secondary alignments, for example a chimeric or split sequence, SQANTI3 only classifies its **primary alignment**. The isoforms with other alignments, and the isoforms that could not be aligned at all, are listed in two extra files (see [Supplementary output](Understanding-the-output-of-SQANTI3-QC.md#supplementary)), and SQANTI3 warns you about them in the log ([issue #216](https://github.com/ConesaLab/SQANTI3/issues/216)).
+        By default minimap2 runs as `minimap2 -ax splice --secondary=no -C5 -uf -G 2000000`. `-uf` assumes that the sequences are in the orientation of the transcript, as Iso-Seq transcripts and oriented ONT reads are. To change it, use `--minimap2_preset` (`splice:hq` for PacBio HiFi/CCS reads) and `--minimap2_args`, whose arguments are added after the default ones and so replace them. For example, `--minimap2_args='-ub'` aligns reads of unknown orientation, such as raw ONT cDNA reads: the strand of each spliced read is then taken from the `ts` tag of minimap2 (`--strand_source tag`), while unspliced reads, which carry no splice signal, keep the strand of their alignment. `--minimap2_args='--junc-bed introns.bed'` gives minimap2 the annotated introns, as a BED file made from the reference annotation with `paftools.js gff2bed`. Write the value with `=` and quotes, as it starts with `-`. minimap2 builds the index of the genome each time it runs; to build it only once for several runs, make it with `minimap2 -x splice -d genome.mmi genome.fa` (with the same preset and arguments) and give it to `--minimap2_index`. These options are ignored with a warning when SQANTI3 does not align the isoforms with minimap2.
+
+    - **BAM/SAM**: if your sequences are already aligned to the reference genome, give the alignment file (`.bam` or `.sam`, sorted or not) to `--isoforms`. SQANTI3 uses those alignments instead of aligning the sequences, so `--fasta` and `--aligner_choice` are not needed (they are ignored with a warning). The isoform IDs are the read names of the alignment, unchanged. The alignment must be made against the genome given with `--refFasta`: SQANTI3 stops if a sequence of the BAM header has another length in the genome, or if isoforms are aligned to a sequence missing from it. The rest of the steps are the same as with FASTA/FASTQ input: only the primary alignment of each isoform is classified, and the strand of each isoform is taken as set by `--strand_source`. With minimap2, align with `-ax splice` so that the alignments carry the `ts` strand tag.
+
+        The isoforms that could not be aligned are listed from the unmapped records of the alignment (flag 4). minimap2 writes them by default, but if they were removed (for instance with `samtools view -F 4` or minimap2 `--sam-hit-only`), SQANTI3 cannot know about them and they are not listed.
 
 *   **Reference transcriptome annotation** in GTF format. This file will be used as reference to describe the amount of novelty across long read transcripts. Some examples of reference transcriptomes for different species can be found in [GENCODE](https://www.gencodegenes.org/) or [CHESS](http://ccb.jhu.edu/chess/).
 

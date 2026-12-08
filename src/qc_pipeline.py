@@ -13,7 +13,7 @@ from src.qc_output import (
 )
 from src.helpers import (
     get_corr_filenames, get_class_junc_filenames, rename_novel_genes, 
-    sequence_correction, predictORF
+    sequence_correction, predictORF, get_corr_bam_name, sort_and_index_alignment
     )
 from src.parsers import (
     get_fusion_component, reference_parser, isoforms_parser
@@ -39,6 +39,7 @@ def run(args, genome_dict=None, reference=None):
 
     # Get filenames
     corrGTF, corrSAM, corrFASTA, corrORF , corrCDS_GTF_GFF = get_corr_filenames(args.dir, args.output) # Fix the path to the corrected CDS file
+    corrBAM = get_corr_bam_name(args.dir, args.output)
     badstrandGTF = args.dir + "/unknown_strand.gtf"
     outputClassPath, outputJuncPath = get_class_junc_filenames(args.dir,args.output)
 
@@ -54,7 +55,10 @@ def run(args, genome_dict=None, reference=None):
     ## correction of sequences and ORF prediction (if gtf provided instead of fasta file, correction of sequences will be skipped)
     sequence_correction(args.dir, args.output, args.cpus, args.chunks, args.fasta,
                         genome_dict, badstrandGTF, args.refFasta, args.isoforms, args.aligner_choice,
-                        gmap_index=args.gmap_index, annotation=args.refGTF)
+                        gmap_index=args.gmap_index, annotation=args.refGTF,
+                        strand_source=args.strand_source, aligned=args.aligned,
+                        minimap2_preset=args.minimap2_preset, minimap2_args=args.minimap2_args,
+                        minimap2_index=args.minimap2_index)
     
     cdsDict = predictORF(args.dir, args.include_ORF, args.orf_input, 
                          corrFASTA, corrORF,args.psauron_threshold, args.cpus)
@@ -70,11 +74,14 @@ def run(args, genome_dict=None, reference=None):
     corrgenPred = GTF_to_genePred(corrGTF)
     isoforms_by_chr = isoforms_parser(corrgenPred)
 
-    ## Run indel computation if sam exists
+    ## Run indel computation if the alignment exists: the SAM of this run, or the sorted BAM
+    ## that a previous run left when its corrected FASTA is reused
     # indelsJunc: dict of pbid --> list of junctions near indel (in Interval format)
     # indelsTotal: dict of pbid --> total indels count
     if os.path.exists(corrSAM):
         (indelsJunc, indelsTotal) = calc_indels_from_sam(corrSAM)
+    elif os.path.exists(corrBAM):
+        (indelsJunc, indelsTotal) = calc_indels_from_sam(corrBAM)
     else:
         indelsJunc = None
         indelsTotal = None
@@ -174,6 +181,10 @@ def run(args, genome_dict=None, reference=None):
         if args.isoform_hits:
             write_isoform_hits(args.dir, args.output, isoforms_info)
         
+        # The alignments are kept as a sorted, indexed BAM (with chunks, after combining them)
+        if os.path.exists(corrSAM):
+            sort_and_index_alignment(corrSAM, corrBAM, args.cpus)
+
         ## Generating report
         if args.report != 'skip':
             # Main SQANTI3 report
