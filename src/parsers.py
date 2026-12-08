@@ -175,7 +175,7 @@ def read_genome(fasta, out_dir, logger=qc_logger):
 
 
 # Version of the layout of the reference cache files; change it whenever what is stored changes
-REF_CACHE_FORMAT = 1
+REF_CACHE_FORMAT = 2
 # Suffix of the reference cache files, written next to the reference GTF (or in the output folder)
 REF_CACHE_SUFFIX = '.sqanti3_cache'
 

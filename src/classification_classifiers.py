@@ -37,13 +37,13 @@ class _PairMetrics(object):
     @property
     def exon_overlap(self):
         if self._exon_overlap is None:
-            self._exon_overlap = calc_exon_overlap(None, self.ref.exons, self.query_ranges)
+            self._exon_overlap = calc_exon_overlap(None, None, self.query_ranges, self.ref)
         return self._exon_overlap
 
     @property
     def splicesite_hit(self):
         if self._splicesite_hit is None:
-            self._splicesite_hit = calc_splicesite_agreement(None, self.ref.exons, self.query_sites)
+            self._splicesite_hit = calc_splicesite_agreement(None, None, self.query_sites, self.ref)
         return self._splicesite_hit
 
 def transcriptsKnownSpliceSites(isoform_hits_name, refs_1exon_by_chr, refs_exons_by_chr, 
