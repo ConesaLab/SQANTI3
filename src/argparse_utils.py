@@ -4,7 +4,7 @@ import gzip
 from src.commands import GFFREAD_PROG, run_command, split_minimap2_args
 from src.helpers import find_isoform_id_collisions, has_reference_sequences, is_alignment_file
 from src.module_logging import qc_logger, filter_logger, rescue_logger
-from src.parsers import read_counts_design, check_counts_design, count_file_samples
+from src.parsers import read_counts_design, check_counts_design, count_file_samples, find_reference_cache
 from src.utilities.rescue.evidence_check import target_count_rules, check_design_for_rules
 
 def valid_file(filename,logger):
@@ -239,7 +239,12 @@ def qc_args_validation(args):
     valid_dir(args.dir,qc_logger)
     # After valid_dir: a GFF reference is converted into the output directory
     args.refGTF_input = args.refGTF # the parameters file records what the user gave, not the converted GTF
-    args.refGTF = valid_gtf(args.refGTF,qc_logger,args.dir)
+    # A reference GTF already parsed into a cache was checked by the run that wrote it
+    if (args.refGTF.endswith('.gtf') and os.path.isfile(args.refGTF)
+            and find_reference_cache(args.refGTF, args.dir, args.genename, args.isoAnnotLite) is not None):
+        qc_logger.info(f"Reference GTF {args.refGTF} has a valid cache; skipping its format check.")
+    else:
+        args.refGTF = valid_gtf(args.refGTF,qc_logger,args.dir)
     
     # FL counts given
     if args.fl_count is not None:

@@ -577,3 +577,15 @@ def test_group_prevalence_columns():
 def test_group_prevalence_absent_without_design():
     d = _transcript_with_counts({"K1": 3, "B1": 2}).as_dict()
     assert not [k for k in d if k.startswith("prevalence_")]
+
+
+def test_fresh_copy_has_its_own_containers():
+    hit = myQueryTranscripts(isoform="PB.1", chrom="chr1", strand="+", subcategory="no_subcategory")
+    copy_hit = hit.fresh_copy()
+    copy_hit.AS_genes.add("G1")
+    copy_hit.associated_gene.append("G1")
+    copy_hit.FL_dict["s1"] = 3
+    assert hit.AS_genes == set() and hit.associated_gene == [] and hit.FL_dict == {}
+    assert copy_hit == myQueryTranscripts(isoform="PB.1", chrom="chr1", strand="+",
+                                          subcategory="no_subcategory", AS_genes={"G1"},
+                                          associated_gene=["G1"], FL_dict={"s1": 3})

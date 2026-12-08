@@ -1,16 +1,23 @@
 import os
 import sys
 import glob
+import mmap
+import pickle
 import re
 import csv
+import subprocess
+import tempfile
 
 import numpy as np
 import pandas as pd
 
 from collections import defaultdict
+from collections.abc import Mapping
 from bx.intervals.intersection import IntervalTree
 from statistics import mean
 from Bio import SeqIO
+from Bio.Seq import Seq
+from Bio.SeqRecord import SeqRecord
 
 from src.utilities.cupcake.sequence.STAR import STARJunctionReader
 from src.utilities.cupcake.io.GFF import collapseGFFReader
@@ -21,6 +28,242 @@ from src.utils import mergeDict, flatten
 from src.module_logging import qc_logger
 from src.commands import run_command
 #from src.commands import GTF2GENEPRED_PROG
+
+
+class IndexedFastaRecord(object):
+    """
+    One sequence of an IndexedGenome, used like the Bio SeqRecord it replaces:
+    len(record), record.name, record.seq[a:b] (a Bio Seq) and record[a:b] (a SeqRecord).
+    The bases are read from the mapped file only when a slice is asked for.
+    """
+    __slots__ = ('genome', 'name', 'length')
+
+    def __init__(self, genome, name, length):
+        self.genome = genome
+        self.name = name
+        self.length = length
+
+    def __len__(self):
+        return self.length
+
+    @property
+    def id(self):
+        return self.name
+
+    @property
+    def seq(self):
+        return _IndexedFastaSeq(self)
+
+    def __getitem__(self, key):
+        return SeqRecord(self.seq[key], id=self.name, name=self.name)
+
+
+class _IndexedFastaSeq(object):
+    """Lazy sequence of an IndexedFastaRecord: slicing it returns a Bio Seq."""
+    __slots__ = ('record',)
+
+    def __init__(self, record):
+        self.record = record
+
+    def __len__(self):
+        return self.record.length
+
+    def __getitem__(self, key):
+        record = self.record
+        if isinstance(key, slice):
+            return Seq(record.genome.fetch(record.name, key))
+        # A single base, as Bio Seq returns it (a one-letter str)
+        return record.genome.fetch(record.name, slice(key, key + 1 if key != -1 else None))
+
+
+class IndexedGenome(Mapping):
+    """
+    Genome FASTA read through its samtools .fai index and a read-only memory map, in place of
+    a dict of chromosome --> SeqRecord with the whole genome in memory. Only the windows that
+    SQANTI3 looks at (splice sites, the bases around the TSS and TTS, RT-switching repeats) are
+    read, so the genome no longer takes about one byte of memory per base, and forked chunk
+    workers share the mapped pages instead of copying them.
+    """
+
+    def __init__(self, fasta, fai):
+        self.fasta = fasta
+        # name --> (length, offset of the first base, bases per line, bytes per line)
+        self.index = {}
+        with open(fai) as handle:
+            for line in handle:
+                name, length, offset, line_bases, line_bytes = line.rstrip('\n').split('\t')[:5]
+                self.index[name] = (int(length), int(offset), int(line_bases), int(line_bytes))
+        self._map = None
+
+    def _mapped(self):
+        # Opened on first use, so the object can be pickled by a non-fork start method
+        if self._map is None:
+            with open(self.fasta, 'rb') as handle:
+                self._map = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+        return self._map
+
+    def __getstate__(self):
+        return {'fasta': self.fasta, 'index': self.index, '_map': None}
+
+    def __getitem__(self, name):
+        return IndexedFastaRecord(self, name, self.index[name][0])
+
+    def __iter__(self):
+        return iter(self.index)
+
+    def __len__(self):
+        return len(self.index)
+
+    def fetch(self, name, window):
+        """
+        Bases of a sequence in a slice, with the same meaning as slicing a Python str
+        (negative or out-of-range ends included).
+
+        :param name: sequence name
+        :param window: slice of 0-based positions
+        :return: str with the bases, in the case they have in the FASTA file
+        """
+        length, offset, line_bases, line_bytes = self.index[name]
+        start, stop, step = window.indices(length)
+        if stop <= start:
+            return ''
+        first = offset + (start // line_bases) * line_bytes + start % line_bases
+        last = offset + ((stop - 1) // line_bases) * line_bytes + (stop - 1) % line_bases
+        bases = self._mapped()[first:last + 1].replace(b'\n', b'').replace(b'\r', b'')
+        return bases.decode('ascii')[::step]
+
+
+def read_genome(fasta, out_dir, logger=qc_logger):
+    """
+    Open the genome FASTA for SQANTI3: an IndexedGenome when the file has, or can be given,
+    a samtools .fai index; otherwise (a compressed FASTA, lines of uneven length, repeated
+    names...) the whole genome is read into a dict of name --> SeqRecord, as before.
+
+    A missing or outdated index is built with samtools faidx next to the FASTA, or in out_dir
+    when the FASTA folder cannot be written.
+
+    :param fasta: path to the genome FASTA
+    :param out_dir: folder for an index that cannot be written next to the FASTA
+    :return: dict-like of sequence name --> record (len(), .seq slicing and record slicing)
+    """
+    from src.commands import SAMTOOLS_PROG
+
+    logger.info(f"Reading genome fasta {fasta}")
+    genome = None
+    fai = None
+    if not fasta.endswith('.gz'):
+        candidates = [fasta + '.fai', os.path.join(out_dir, os.path.basename(fasta) + '.fai')]
+        fasta_time = os.path.getmtime(fasta)
+        fai = next((path for path in candidates
+                    if os.path.exists(path) and os.path.getmtime(path) >= fasta_time), None)
+        for path in candidates:
+            if fai is None:
+                try:
+                    result = subprocess.run([SAMTOOLS_PROG, 'faidx', fasta, '--fai-idx', path],
+                                            capture_output=True, text=True)
+                except FileNotFoundError:
+                    result = None
+                if result is not None and result.returncode == 0:
+                    fai = path
+                    logger.info(f"Genome index written to {path}")
+    if fai is not None:
+        genome = IndexedGenome(fasta, fai)
+    else:
+        logger.warning(f"Could not index {fasta} with samtools faidx; reading the whole genome into memory.")
+        genome = dict((r.name, r) for r in SeqIO.parse(open(fasta), 'fasta'))
+    return genome
+
+
+# Version of the layout of the reference cache files; change it whenever what is stored changes
+REF_CACHE_FORMAT = 2
+# Suffix of the reference cache files, written next to the reference GTF (or in the output folder)
+REF_CACHE_SUFFIX = '.sqanti3_cache'
+
+
+def reference_cache_key(annot, gene_name, isoAnnot):
+    """
+    What a reference cache must have been made from to be used: the same GTF file (path, size
+    and modification time), the same gtfToGenePred options and the same cache layout.
+    """
+    stat = os.stat(annot)
+    return {'format': REF_CACHE_FORMAT, 'gtf': os.path.realpath(annot), 'size': stat.st_size,
+            'mtime_ns': stat.st_mtime_ns, 'gene_name_as_name2': bool(gene_name or isoAnnot)}
+
+
+def reference_cache_paths(annot, out_dir):
+    """Places of the reference cache, by preference: next to the GTF, then in out_dir."""
+    return [annot + REF_CACHE_SUFFIX,
+            os.path.join(out_dir, os.path.basename(annot) + REF_CACHE_SUFFIX)]
+
+
+def find_reference_cache(annot, out_dir, gene_name=False, isoAnnot=False):
+    """
+    Path of a reference cache that was made from this GTF with these options, or None.
+    Only the key at the start of each file is read.
+
+    Security note: the cache is a pickle, so it must not come from an untrusted source; a
+    pickle written by someone else can run code when it is loaded.
+    """
+    key = reference_cache_key(annot, gene_name, isoAnnot)
+    found = None
+    for path in reference_cache_paths(annot, out_dir):
+        if found is None and os.path.exists(path):
+            try:
+                with open(path, 'rb') as handle:
+                    if pickle.load(handle) == key:
+                        found = path
+            except (OSError, EOFError, pickle.UnpicklingError, AttributeError, ImportError):
+                pass
+    return found
+
+
+def load_reference_cache(annot, out_dir, gene_name, isoAnnot, logger=qc_logger):
+    """
+    Read the genePred text and the parsed genePred records of the reference from its cache.
+
+    :return: (genePred text, list of genePredRecord in file order), or None without a valid cache
+    """
+    path = find_reference_cache(annot, out_dir, gene_name, isoAnnot)
+    cached = None
+    if path is not None:
+        try:
+            with open(path, 'rb') as handle:
+                pickle.load(handle)
+                cached = pickle.load(handle)
+            logger.info(f"Reference annotation read from its cache {path}")
+        except (OSError, EOFError, pickle.UnpicklingError, AttributeError, ImportError) as error:
+            logger.warning(f"Could not read the reference cache {path} ({error}); parsing the GTF.")
+    return cached
+
+
+def save_reference_cache(annot, out_dir, gene_name, isoAnnot, genepred, references, logger=qc_logger):
+    """
+    Write the reference cache next to the GTF, or in out_dir when the GTF folder cannot be
+    written. The file is written under a temporary name and then renamed, so a run reading
+    the cache never sees half a file.
+    """
+    with open(genepred) as handle:
+        genepred_text = handle.read()
+    key = reference_cache_key(annot, gene_name, isoAnnot)
+    saved = None
+    for path in reference_cache_paths(annot, out_dir):
+        if saved is None:
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile('wb', dir=os.path.dirname(os.path.abspath(path)),
+                                                 prefix='.sqanti3_cache_', delete=False) as handle:
+                    temporary = handle.name
+                    pickle.dump(key, handle, protocol=pickle.HIGHEST_PROTOCOL)
+                    pickle.dump((genepred_text, references), handle, protocol=pickle.HIGHEST_PROTOCOL)
+                os.replace(temporary, path)
+                saved = path
+            except OSError as error:
+                logger.warning(f"Could not write the reference cache {path}: {error}")
+                if temporary is not None and os.path.exists(temporary):
+                    os.remove(temporary)
+    if saved is not None:
+        logger.info(f"Reference annotation cached in {saved} for later runs")
+
 
 def reference_parser(annot,out_dir,out_pref,genome_chroms,gene_name=False,isoAnnot=False,logger=qc_logger):
     """
@@ -46,8 +289,16 @@ def reference_parser(annot,out_dir,out_pref,genome_chroms,gene_name=False,isoAnn
 
     referenceFiles = os.path.join(out_dir, "refAnnotation_"+out_pref+".genePred")
     logger.info("**** Parsing Reference Transcriptome....")
-    if os.path.exists(referenceFiles):
+    cached = load_reference_cache(annot, out_dir, gene_name, isoAnnot, logger)
+    if cached is not None:
+        genepred_text, references = cached
+        # The genePred is still written, as it is an output of the run
+        if not os.path.exists(referenceFiles):
+            with open(referenceFiles, 'w') as handle:
+                handle.write(genepred_text)
+    elif os.path.exists(referenceFiles):
         logger.info(f"{referenceFiles} already exists. Using it.")
+        references = list(genePredReader(referenceFiles))
     else:
         # gtf to genePred
         cmd = f"{GTF2GENEPRED_PROG} {annot} {referenceFiles} -genePredExt -allErrors -ignoreGroupsWithoutExons"
@@ -57,6 +308,10 @@ def reference_parser(annot,out_dir,out_pref,genome_chroms,gene_name=False,isoAnn
                 qc_logger.warning("If the QC report has no genes, double check your reference GTF.")
             cmd += ' -geneNameAsName2'
         run_command(cmd,logger, f"{out_dir}/logs/GTF_to_genePred.log", "GTF to genePred conversion")
+        references = list(genePredReader(referenceFiles))
+        # Only a genePred converted here from this GTF is cached: one found in out_dir
+        # may come from another annotation
+        save_reference_cache(annot, out_dir, gene_name, isoAnnot, referenceFiles, references, logger)
 
     ## parse reference annotation
     # 1. ignore all miRNAs (< 200 bp)
@@ -73,7 +328,7 @@ def reference_parser(annot,out_dir,out_pref,genome_chroms,gene_name=False,isoAnn
     # dict of gene name --> list of known begins and ends (begin always < end, regardless of strand)
     known_5_3_by_gene = defaultdict(lambda: {'begin':set(), 'end': set()})
 
-    for r in genePredReader(referenceFiles):
+    for r in references:
         known_5_3_by_gene[r.gene]['begin'].add(r.txStart)
         known_5_3_by_gene[r.gene]['end'].add(r.txEnd)
         if r.exonCount == 1:

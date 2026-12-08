@@ -2,7 +2,6 @@ import os, timeit, sys
 import subprocess
 
 from csv import DictReader
-from Bio import SeqIO  # type: ignore
 
 from src.utilities.indels_annot import calc_indels_from_sam
 
@@ -16,7 +15,7 @@ from src.helpers import (
     sequence_correction, predictORF, get_corr_bam_name, sort_and_index_alignment
     )
 from src.parsers import (
-    get_fusion_component, reference_parser, isoforms_parser
+    get_fusion_component, reference_parser, isoforms_parser, read_genome
 )
 from src.config import FIELDS_CLASS 
 from src.commands import (
@@ -49,9 +48,7 @@ def run(args, genome_dict=None, reference=None):
     # With chunks, the genome and the parsed reference can come from the
     # parent process, which read them once for all the chunks
     if genome_dict is None:
-        qc_logger.info(f"Reading genome fasta {args.refFasta}")
-        # NOTE: can't use LazyFastaReader because inefficient. Bring the whole genome in!
-        genome_dict = dict((r.name, r) for r in SeqIO.parse(open(args.refFasta), 'fasta'))
+        genome_dict = read_genome(args.refFasta, args.dir)
     ## correction of sequences and ORF prediction (if gtf provided instead of fasta file, correction of sequences will be skipped)
     sequence_correction(args.dir, args.output, args.cpus, args.chunks, args.fasta,
                         genome_dict, badstrandGTF, args.refFasta, args.isoforms, args.aligner_choice,

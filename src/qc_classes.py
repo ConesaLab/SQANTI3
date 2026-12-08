@@ -1,5 +1,7 @@
 #!/usr/bin/env python
 import os
+from operator import attrgetter
+from Bio.Seq import reverse_complement
 from bx.intervals import Interval, IntervalTree
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -101,15 +103,32 @@ class genePredRecord(object):
         self.exonEnds = exonEnds       # 1-based ends
         self.gene = gene
 
+        self._build_exons()
+
+    def _build_exons(self):
+        """Length, exon intervals and junctions, all worked out from the exon starts and ends."""
         self.length = 0
         self.exons = []
 
-        for s,e in zip(exonStarts, exonEnds):
+        for s,e in zip(self.exonStarts, self.exonEnds):
             self.length += e-s
             self.exons.append(Interval(s, e))
 
         # junctions are stored (1-based last base of prev exon, 1-based first base of next exon)
         self.junctions = [(self.exonEnds[i],self.exonStarts[i+1]) for i in range(self.exonCount-1)]
+
+    # Attributes left out of a pickle (the reference cache) and rebuilt when it is read. A
+    # pickle does not keep integers shared, so the junctions would hold their own copies of
+    # the exon coordinates; rebuilding them shares the integers again, as a parsed genePred
+    # does, and the cached reference takes much less memory once read.
+    _NOT_PICKLED = ('length', 'exons', 'junctions')
+
+    def __getstate__(self):
+        return {k: v for k, v in self.__dict__.items() if k not in self._NOT_PICKLED}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._build_exons()
 
     def _validate_inputs(self, txStart, txEnd, cdsStart, cdsEnd,strand, exonCount, exonStarts, exonEnds):
 
@@ -167,15 +186,27 @@ class genePredRecord(object):
         d = self.exonEnds[i]
         a = self.exonStarts[i+1]
 
-        seq_d = genome_dict[self.chrom].seq[d:d+2]
-        seq_a = genome_dict[self.chrom].seq[a-2:a]
+        # Plain strings: this runs for every junction of every query, and building Seq
+        # objects for two-base windows was most of its cost. The memory-mapped genome
+        # (IndexedGenome) gives the bases as a str directly; a dict of SeqRecord (no .fai
+        # index) is sliced as before
+        fetch = getattr(genome_dict, 'fetch', None)
+        if fetch is not None:
+            seq_d = fetch(self.chrom, slice(d, d+2))
+            seq_a = fetch(self.chrom, slice(a-2, a))
+        else:
+            seq = genome_dict[self.chrom].seq
+            seq_d = str(seq[d:d+2])
+            seq_a = str(seq[a-2:a])
 
         if self.strand == '+':
-            return (str(seq_d)+str(seq_a)).upper()
+            return (seq_d+seq_a).upper()
         else:
-            return (str(seq_a.reverse_complement())+str(seq_d.reverse_complement())).upper()
+            return (reverse_complement(seq_a, inplace=False)+reverse_complement(seq_d, inplace=False)).upper()
 
-@dataclass
+# Slots instead of a __dict__: one object is kept for every query, and with 72 fields
+# its __dict__ cannot share keys with the other objects (about 1 KB more per query)
+@dataclass(slots=True)
 class myQueryTranscripts:
     isoform: str
     chrom: Optional[str] = None
@@ -279,14 +310,15 @@ class myQueryTranscripts:
         
     def _validate_types(self):
         nullable_fields = self._nullable_fields()
-        for field_name, expected_type in self.__annotations__.items():
+        for field_name, expected_type, plain_types in self._field_checks():
             value = getattr(self, field_name)
 
             # Skip None values unless the field is not Optional
             if value is None:
                 if field_name not in nullable_fields:
                     raise TypeError(f"'{field_name}' must be of type {expected_type}, but got None")
-            elif not self._is_instance_of_type(value, expected_type):
+            elif not (isinstance(value, plain_types) if plain_types is not None
+                      else self._is_instance_of_type(value, expected_type)):
                 raise TypeError(f"'{field_name}' must be of type {expected_type}, got {type(value).__name__} (value: {value})")
 
     @classmethod
@@ -303,6 +335,26 @@ class myQueryTranscripts:
             if (get_origin(expected_type) is Union and type(None) in get_args(expected_type))
             or expected_type is Optional or expected_type is type(None)
         )
+
+    @classmethod
+    @cache
+    def _field_checks(cls):
+        """
+        (name, annotation, plain_types) of each field, worked out once per class.
+        plain_types is what isinstance() is given for annotations without containers
+        (str, Optional[int]...), which is the same check _is_instance_of_type makes for
+        them; it is None for List, Set and Dict annotations, checked item by item.
+        """
+        checks = []
+        for field_name, expected_type in cls.__annotations__.items():
+            origin, args = cls._type_parts(expected_type)
+            plain_types = None
+            if origin is None:
+                plain_types = expected_type
+            elif origin is Union and all(get_origin(arg) is None for arg in args):
+                plain_types = args
+            checks.append((field_name, expected_type, plain_types))
+        return tuple(checks)
 
     @staticmethod
     @cache
@@ -360,17 +412,40 @@ class myQueryTranscripts:
                 return None
         return None
 
+    def fresh_copy(self):
+        """
+        Copy of this object with its own lists, sets and dicts. It skips the per-field type
+        checks of the constructor, which already ran for this object: building one object per
+        reference gene compared with each query made them a large share of the
+        classification time.
+        """
+        # Field by field: copy.copy of a slotted object goes through copyreg and its
+        # generic slot handling, about 60 % slower
+        new = object.__new__(type(self))
+        for name, value in zip(self.__slots__, _query_field_values(self)):
+            setattr(new, name, value)
+        new.associated_gene = list(self.associated_gene)
+        new.associated_transcript = list(self.associated_transcript)
+        new.FL_dict = dict(self.FL_dict)
+        new.prevalence_dict = dict(self.prevalence_dict)
+        new.AS_genes = set(self.AS_genes)
+        for name in ('genes', 'transcripts'):
+            value = getattr(self, name)
+            setattr(new, name, list(value) if value is not None else None)
+        return new
+
     def update(self, attrs: dict):
         for key, val in attrs.items():
             setattr(self, key, val)
     
     # Output methods
     def __str__(self):
-        return str([{k: getattr(self, k)} for k in vars(self)])
+        return str([{k: getattr(self, k)} for k in self.__slots__])
         # return f"{self.isoform}: {self.geneName()} ({self.structural_category})"
 
     def as_dict(self):
-        base = self.__dict__.copy()
+        # __slots__ holds the field names in their declaration order
+        base = {name: getattr(self, name) for name in self.__slots__}
         base["ratio_exp"] = self.ratioExp()
         base["ORF_length"] = self.get_orf_size()
         base["associated_gene"] = self.geneName()
@@ -399,7 +474,10 @@ class myQueryTranscripts:
             if attr in base:
                 del base[attr]
         return base
-    
+
+# Values of every field of a myQueryTranscripts, in the order of its __slots__
+_query_field_values = attrgetter(*myQueryTranscripts.__slots__)
+
 @dataclass
 class myQueryProteins:
     cds_start: int
