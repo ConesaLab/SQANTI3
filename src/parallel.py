@@ -542,6 +542,9 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     f_gtf.close()
     if not args.classification_only:
         f_junc_temp.close()
+    # Close the combined hits so that write_isoform_hits reads all of them
+    if args.isoform_hits:
+        isoform_hits.close()
 
     if args.fasta or args.aligned:
         combine_alignment_outputs(args, split_dirs)
@@ -552,8 +555,6 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     fields_junc_cur = headers[0]
     finalize_isoforms(args, spilled_groups, n_isoforms, None, fields_junc_cur, genome_dict,
                       corrGTF, corrFASTA, corrCDS_GTF_GFF, outputClassPath, outputJuncPath)
-    if args.isoform_hits:
-        isoform_hits.close()
 
     if args.include_ORF:
         f_faa.close()

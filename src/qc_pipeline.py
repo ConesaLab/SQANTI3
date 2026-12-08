@@ -227,12 +227,16 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
                 fout_class = DictWriter(h, fieldnames=list(header), delimiter='\t')
                 fout_class.writeheader()
             for iso, hit in isoforms_info.items():
-                fout_class.writerow(hit.as_dict())
-                # Kept for the files written after the classification
+                # Isoforms omitted by --min_ref_len are left out of the classification
+                if (omit_short and hit.ref_length is not None
+                        and int(hit.ref_length) <= int(args.min_ref_len)):
+                    omitted[iso] = hit
+                else:
+                    fout_class.writerow(hit.as_dict())
+                # Kept for the files written after the classification (the isoform hits
+                # include the omitted isoforms)
                 if args.include_ORF or args.isoform_hits:
                     output_info[iso] = IsoformOutputInfo(hit, args.isoform_hits)
-                if omit_short and hit.refLen != 'NA' and int(hit.refLen) <= int(args.min_ref_len):
-                    omitted[iso] = hit
     if fout_class is None:
         # No isoform: fails as writing the classification of no isoform always did
         write_classification_output({}, outputClassPath)
@@ -247,14 +251,15 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
     if not args.classification_only:
         write_junction_output(outputJuncPath, RTS_info, fields_junc_cur)
 
-    #write omitted isoforms if requested minimum reference length is more than 0
+    #write omitted isoforms if requested minimum reference length is more than 0,
+    #with the classification header even when no isoform is omitted
     if omit_short:
-        write_omitted_isoforms(omitted, args.dir, args.output, args.min_ref_len, args.is_fusion)
+        write_omitted_isoforms(omitted, args.dir, args.output, args.min_ref_len, args.is_fusion,
+                               header=None if fout_class is None else fout_class.fieldnames)
 
     #isoform hits to file if requested
     if args.isoform_hits:
-        write_isoform_hits(args.dir, args.output,
-                           {iso: info for iso, info in output_info.items() if iso not in omitted})
+        write_isoform_hits(args.dir, args.output, output_info)
 
     for path in groups:
         os.remove(path)

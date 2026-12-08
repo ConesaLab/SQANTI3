@@ -16,19 +16,22 @@ from src.helpers import NOVEL_GENE_CATEGORIES, get_isoform_hits_name, get_omitte
 from src.module_logging import qc_logger
 from src.utils import find_closest_in_list
 
-def write_omitted_isoforms(isoforms_info, outdir,prefix,min_ref_len,is_fusion):
+def write_omitted_isoforms(isoforms_info, outdir,prefix,min_ref_len,is_fusion,header=None):
     if min_ref_len > 0 and not is_fusion:
         omitted_name = get_omitted_name(outdir,prefix)
+        # Header taken before any isoform is removed (or given), so that the
+        # file is still written when no isoform is omitted
+        if header is None:
+            header = next(iter(isoforms_info.values())).as_dict().keys()
         omitted_iso = {key: isoforms_info[key] for key in isoforms_info 
-                       if not isoforms_info[key].refLen == 'NA' and int(isoforms_info[key].refLen) <= int(min_ref_len)}
+                       if isoforms_info[key].ref_length is not None and int(isoforms_info[key].ref_length) <= int(min_ref_len)}
         
         for key in omitted_iso:
             del isoforms_info[key]
         
-        omitted_keys = sorted(omitted_iso.keys(), key=lambda x: (omitted_iso[x].chrom, omitted_iso[x].id))
+        omitted_keys = sorted(omitted_iso.keys(), key=lambda x: (omitted_iso[x].chrom, omitted_iso[x].isoform))
         
         with open(omitted_name, 'w') as h:
-            header = next(iter(omitted_iso.values())).as_dict().keys()
             fout_omitted = DictWriter(h, fieldnames=list(header), delimiter='\t')
             fout_omitted.writeheader()
             for key in omitted_keys:
@@ -245,9 +248,9 @@ def write_collapsed_GFF_with_CDS(isoforms_info, input_gff, output_gff):
                     r.cds_exons.append(Interval(exon.start, min(e, exon.end)))
             write_collapseGFF_format(f, r)
 
-def write_isoform_hits(isoform_hits_name,data_list):
+def append_isoform_hit(isoform_hits_name,data_list):
     """
-    Write isoform hits to a temporary file.
+    Append one isoform hit to the temporary file.
     :param isoform_hits_name: Name of the file to write the hits to.
     :param data_list: List of data to write.
     """
