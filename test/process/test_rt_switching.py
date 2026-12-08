@@ -8,7 +8,7 @@ sys.path.insert(0, main_path)
 from src.classification_steps import classify_isoform
 from src.parsers import isoforms_parser, reference_parser
 from src.qc_computations import (
-    process_rts
+    process_rts, process_rts_by_chromosome
 )
 from src.utilities.rt_switching import rts
 from src.qc_output import write_junction_output
@@ -95,3 +95,43 @@ def test_junction_output_rts_column(junctions_file, genome, genome_dict, tmp_pat
     assert (iso.drop(["junction_1", "junction_3"]) == "FALSE").all()
     rts_true = {(i, j) for i, js in RTS_info.items() for j in js}
     assert set(map(tuple, result.loc[result["RTS_junction"] == "TRUE", ["isoform", "junction_number"]].values)) == rts_true
+
+
+def test_rts_by_chromosome_matches_the_whole_file(junctions_file, genome, genome_dict, tmp_path):
+    """Same calls and same results file, with each chromosome in one run of rows or in two
+    (as after combining chunks, where one junction can be in both)."""
+    with open(junctions_file, newline='') as handle:
+        lines = handle.readlines()
+    header, rows = lines[0], [row for row in lines[1:] if row.strip()]
+    columns = header.rstrip('\r\n').split('\t')
+    chrom_col, iso_col = columns.index('chrom'), columns.index('isoform')
+    isoforms = [row.split('\t')[iso_col] for row in rows]
+    # Split at an isoform boundary near the middle, as chunks never split an isoform
+    half = next(i for i in range(len(rows) // 2, len(rows)) if isoforms[i] != isoforms[i - 1])
+
+    def other_chrom(part):
+        moved = []
+        for row in part:
+            fields = row.split('\t')
+            fields[chrom_col] = 'chrZ'
+            fields[iso_col] = 'Z_' + fields[iso_col]
+            moved.append('\t'.join(fields))
+        return moved
+
+    layouts = {"one_run": rows + other_chrom(rows),
+               "chunks": rows[:half] + other_chrom(rows[:half]) + rows[half:] + other_chrom(rows[half:])}
+    genome_two = dict(genome_dict)
+    genome_two['chrZ'] = genome_dict[rows[0].split('\t')[chrom_col]]
+    for name, content in layouts.items():
+        results = {}
+        for mode in ("whole", "by_chrom"):
+            folder = tmp_path / name / mode
+            folder.mkdir(parents=True)
+            (folder / "j_tmp").write_text(header + ''.join(content), newline='')
+            if mode == "whole":
+                _, info = process_rts({}, str(folder / "j"), genome, genome_two)
+            else:
+                info = process_rts_by_chromosome(str(folder / "j"), genome, genome_two)
+            results[mode] = (info, (folder / "RTS" / "sj.rts.results.tsv").read_bytes())
+        assert results["whole"][0], "the test data must have RT-switching junctions"
+        assert results["by_chrom"] == results["whole"]

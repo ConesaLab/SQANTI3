@@ -1,30 +1,33 @@
 import os, timeit, sys
+import shutil
 import subprocess
 
-from csv import DictReader
+from csv import DictWriter
 
 from src.utilities.indels_annot import calc_indels_from_sam
 
 from src.qc_output import (
     cleanup, generate_report, generate_tusco_report, save_isoforms_info,
     write_classification_output, write_isoform_hits, write_junction_output,
-    write_omitted_isoforms, write_collapsed_GFF_with_CDS
+    write_omitted_isoforms, write_collapsed_GFF_with_CDS, IsoformOutputInfo,
+    read_spilled_isoforms, read_spilled_summary
 )
 from src.helpers import (
-    get_corr_filenames, get_class_junc_filenames, rename_novel_genes, 
+    get_corr_filenames, get_class_junc_filenames, get_spill_dir, rename_novel_genes,
+    novel_gene_name, NOVEL_GENE_CATEGORIES,
     sequence_correction, predictORF, get_corr_bam_name, sort_and_index_alignment
     )
 from src.parsers import (
-    get_fusion_component, reference_parser, isoforms_parser, read_genome
+    get_fusion_component, reference_by_chromosome, read_genome
 )
 from src.config import FIELDS_CLASS 
 from src.commands import (
     ISOANNOT_PROG, GTF_to_genePred
 )
 from src.qc_computations import (
-    classify_fsm, isoform_expression_info, isoforms_junctions,
-    process_rts, ratio_TSS_dict_reading,
-    full_length_quantification
+    add_fsm_gene_stats, add_gene_expression, apply_full_length_counts, assign_expression,
+    fsm_gene_classes, new_fsm_gene_stats, process_rts_by_chromosome, read_full_length_counts,
+    read_isoform_expression
 )
 from src.classification_preprocessing import (
     initialize_isoform_hits, read_CAGE_peaks, read_polyA_peaks,
@@ -60,16 +63,14 @@ def run(args, genome_dict=None, reference=None):
     cdsDict = predictORF(args.dir, args.include_ORF, args.orf_input, 
                          corrFASTA, corrORF,args.psauron_threshold, args.cpus)
 
-    ## parse reference id (GTF) to dicts
+    ## parse reference id (GTF), handed out one chromosome at a time
     if reference is None:
-        reference = reference_parser(args.refGTF,args.dir,args.output, list(genome_dict.keys()),
-                                     args.genename, args.isoAnnotLite)
-    refs_1exon_by_chr, refs_exons_by_chr, \
-        junctions_by_chr, junctions_by_gene, start_ends_by_gene = reference
+        reference = reference_by_chromosome(args.refGTF,args.dir,args.output, list(genome_dict.keys()),
+                                            args.genename, args.isoAnnotLite)
 
-    ## parse query isoforms
+    ## parse query isoforms: the classification reads them one chromosome at a time
+    qc_logger.info("**** Parsing Isoforms.")
     corrgenPred = GTF_to_genePred(corrGTF)
-    isoforms_by_chr = isoforms_parser(corrgenPred)
 
     ## Run indel computation if the alignment exists: the SAM of this run, or the sorted BAM
     ## that a previous run left when its corrected FASTA is reused
@@ -82,12 +83,12 @@ def run(args, genome_dict=None, reference=None):
     else:
         indelsJunc = None
         indelsTotal = None
-    
+
     # Preprocess isoform data
     fusion_components =  get_fusion_component(args.isoforms) if args.is_fusion else {}
     isoform_hits_name = initialize_isoform_hits(args.dir, args.output,args.isoform_hits)
     star_out, star_index, SJcovNames,\
-        SJcovInfo, fields_junc_cur = SJ_coverage(args.short_reads, args.coverage, 
+        SJcovInfo, fields_junc_cur = SJ_coverage(args.short_reads, args.coverage,
                                                  args.refFasta, args.dir, args.cpus)
     ratio_TSS_dict = TSS_ratio_calculation(args.SR_bam, args.short_reads, star_out,
                                            star_index, corrGTF, args.ratio_TSS_metric, args.dir,
@@ -97,87 +98,34 @@ def run(args, genome_dict=None, reference=None):
     polyA_motif_list = read_polyA_motifs(args.polyA_motif_list)
     phyloP_reader = read_phyloP_bed(args.phyloP_bed)
 
-    # isoform classification + intra-priming + id and junction characterization
-    isoforms_info, ratio_TSS_dict = isoform_classification_pipeline(
+    # isoform classification + intra-priming + id and junction characterization, one
+    # chromosome at a time; the TSS ratio, indels and junction data of each isoform are added
+    # there too, as each chromosome is written to spill_dir
+    spill_dir = get_spill_dir(args.dir, args.output)
+    spilled = isoform_classification_pipeline(
         args.sites, args.window, args.is_fusion,
-        isoforms_by_chr, refs_1exon_by_chr, refs_exons_by_chr, junctions_by_chr,
-        junctions_by_gene, start_ends_by_gene, genome_dict, indelsJunc, cdsDict,
+        corrgenPred, reference, genome_dict, indelsJunc, indelsTotal, cdsDict,
         outputJuncPath, fusion_components, isoform_hits_name,
         SJcovNames, SJcovInfo, fields_junc_cur, ratio_TSS_dict, cage_peak_obj,
-        polya_peak_obj, polyA_motif_list, phyloP_reader)
+        polya_peak_obj, polyA_motif_list, phyloP_reader, spill_dir)
 
 
-    qc_logger.info(f"Number of classified isoforms: {len(isoforms_info)}")
-    
-    # This steps are avoided in the parallel implementation
+    qc_logger.info(f"Number of classified isoforms: {spilled['n_isoforms']}")
+
+    # The steps that need all the isoforms are avoided in the parallel implementation
     # They are run instead after combining the chunks
-    if args.chunks == 1:
-        ## FSM classification
-        isoforms_info = rename_novel_genes(isoforms_info, args.novel_gene_prefix)
-        isoforms_info = classify_fsm(isoforms_info)
-        qc_logger.info(f"After classify fsm: {len(isoforms_info)}")
-        
-        ## FL count file
-    
-        if args.fl_count:
-            isoforms_info = full_length_quantification(args.fl_count, isoforms_info, args.counts_design,
-                                                   args.min_expression)
-        else:
-            qc_logger.info("Full-length read abundance files not provided.")
-
-        ## RT-switching computation
-        qc_logger.info("RT-switching computation")
-        isoforms_info, RTS_info = process_rts(isoforms_info,outputJuncPath,
-                                                        args.refFasta,genome_dict)
-        qc_logger.info(f"After RTS classification: {len(isoforms_info)}")
-
-    
-    ## TSS ratio dict reading
-    if ratio_TSS_dict is not None:
-        isoforms_info = ratio_TSS_dict_reading(isoforms_info, ratio_TSS_dict)
-
-    ## Isoform expression information
-    if args.chunks == 1:
-        isoforms_info = isoform_expression_info(isoforms_info,args.expression,args.short_reads,
-                                               args.dir,corrFASTA,args.cpus)
-
-    if indelsTotal is not None:
-        for iso in isoforms_info:
-            if iso in indelsTotal:
-                isoforms_info[iso].n_indels = indelsTotal[iso]
-            else:
-                isoforms_info[iso].n_indels = 0
-
-    ## Read junction files and create attributes per id
-    reader = DictReader(open(outputJuncPath+"_tmp"), delimiter='\t')
-    fields_junc_cur = reader.fieldnames
-    isoforms_info = isoforms_junctions(isoforms_info, reader)
-
-    #### qc_logger.infoing output file:
-    qc_logger.info("Writing output files")
-
     if args.chunks != 1:
-        save_isoforms_info(isoforms_info, fields_junc_cur, args.dir, args.output)
-        
+        qc_logger.info("Writing output files")
+        save_isoforms_info(spilled, fields_junc_cur, args.dir, args.output)
+
     else:
-        # Write corrected GTF with CDS
-        if args.include_ORF:
-            write_collapsed_GFF_with_CDS(isoforms_info, corrGTF, corrCDS_GTF_GFF)
+        # Per-gene data (novel genes, FSM class, expression), FL counts and RT switching,
+        # then the classification and the other outputs
+        finalize_isoforms(args, [spilled['groups']], spilled['n_isoforms'], spilled['junction_ranges'],
+                          fields_junc_cur, genome_dict, corrGTF, corrFASTA, corrCDS_GTF_GFF,
+                          outputClassPath, outputJuncPath)
+        shutil.rmtree(spill_dir, ignore_errors=True)
 
-        # Write final classification
-        write_classification_output(isoforms_info, outputClassPath)
-
-        # Now that RTS info is obtained, we can write the final junctions.txt
-        write_junction_output(outputJuncPath, RTS_info, fields_junc_cur)
-
-        #write omitted isoforms if requested minimum reference length is more than 0
-        isoforms_info = write_omitted_isoforms(isoforms_info, args.dir, args.output, 
-                                            args.min_ref_len, args.is_fusion)
-        
-        #isoform hits to file if requested
-        if args.isoform_hits:
-            write_isoform_hits(args.dir, args.output, isoforms_info)
-        
         # The alignments are kept as a sorted, indexed BAM (with chunks, after combining them)
         if os.path.exists(corrSAM):
             sort_and_index_alignment(corrSAM, corrBAM, args.cpus)
@@ -187,7 +135,7 @@ def run(args, genome_dict=None, reference=None):
             # Main SQANTI3 report
             generate_report(args.saturation, args.report, outputClassPath, outputJuncPath)
          # Run TUSCO benchmarking report if requested
-         
+
         if hasattr(args, 'tusco') and args.tusco:
             # Pass both sample GTF (corrected) and reference GTF for IGV-like plots
             generate_tusco_report(args.tusco, outputClassPath, corrGTF, args.refGTF)
@@ -195,6 +143,115 @@ def run(args, genome_dict=None, reference=None):
 
     stop3 = timeit.default_timer()
     qc_logger.info(f"SQANTI3 complete in {round(stop3 - start3,2)} sec.")
+
+
+def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_junc_cur, genome_dict,
+                      corrGTF, corrFASTA, corrCDS_GTF_GFF, outputClassPath, outputJuncPath):
+    """
+    Add what depends on all the isoforms and write the outputs, reading the classified
+    isoforms one chromosome at a time (in output order: chunk by chunk, then by chromosome
+    and id). A first pass over the isoform summaries makes the per-gene data in that order
+    (novel gene numbers, FSM classes, gene expression sums); the second pass gives each
+    isoform its novel gene, FSM class, RT switching, FL counts and expression and writes it to
+    the classification. Then the GFF with CDS, the junctions, the omitted isoforms and the
+    isoform hits are written. Only the per-isoform data needed by these last files is kept.
+
+    :param args: QC arguments
+    :param group_lists: for each chunk (one without chunks), the files of classified isoforms
+                        in output order (isoform_classification_pipeline)
+    :param n_isoforms: number of classified isoforms
+    :param junction_ranges: chromosome -> byte ranges of its rows in the junction table, or
+                            None to find them in the table
+    :param fields_junc_cur: header of the junction table
+    :param genome_dict: genome already read, or None to read it
+    """
+    groups = [path for paths in group_lists for path in paths]
+
+    # First pass: per-gene data, in output order as when all the isoforms were in one dict
+    exp_dict = read_isoform_expression(args.expression, args.short_reads, args.dir, corrFASTA, args.cpus)
+    gene_exp_dict = {} if exp_dict is not None else None
+    gene_stats = new_fsm_gene_stats()
+    novel_gene_index = 1
+    for path in groups:
+        for iso, gene, structural_category in read_spilled_summary(path):
+            if gene is None:
+                gene = novel_gene_name(novel_gene_index, args.novel_gene_prefix)
+                novel_gene_index += 1
+            add_fsm_gene_stats(gene_stats, gene, structural_category)
+            if gene_exp_dict is not None:
+                add_gene_expression(exp_dict, gene_exp_dict, iso, gene)
+    gene_class_map = fsm_gene_classes(gene_stats)
+    qc_logger.info(f"After classify fsm: {n_isoforms}")
+
+    ## FL count file
+    fl_counts = None
+    if args.fl_count:
+        fl_counts = read_full_length_counts(args.fl_count, args.counts_design, args.min_expression)
+    else:
+        qc_logger.info("Full-length read abundance files not provided.")
+
+    ## RT-switching computation
+    qc_logger.info("RT-switching computation")
+    RTS_info = process_rts_by_chromosome(outputJuncPath, args.refFasta, genome_dict, junction_ranges)
+    qc_logger.info(f"After RTS classification: {n_isoforms}")
+
+    #### qc_logger.infoing output file:
+    qc_logger.info("Writing output files")
+    omit_short = args.min_ref_len > 0 and not args.is_fusion
+    omitted = {}
+    output_info = {}
+    n_missing_fl = 0
+    novel_gene_index = 1
+    with open(outputClassPath, 'w') as h:
+        fout_class = None
+        for path in groups:
+            isoforms_info = rename_novel_genes(read_spilled_isoforms(path), args.novel_gene_prefix,
+                                               novel_gene_index)
+            novel_gene_index += sum(1 for hit in isoforms_info.values()
+                                    if hit.structural_category in NOVEL_GENE_CATEGORIES)
+            for iso, hit in isoforms_info.items():
+                hit.FSM_class = gene_class_map[hit.geneName()]
+                hit.RTS_stage = "TRUE" if iso in RTS_info else "FALSE"
+            if fl_counts is not None:
+                n_missing_fl += apply_full_length_counts(fl_counts, isoforms_info)
+            assign_expression(isoforms_info, exp_dict, gene_exp_dict)
+
+            # Write final classification, with the header of the first isoform
+            if fout_class is None and isoforms_info:
+                header = next(iter(isoforms_info.values())).as_dict().keys()
+                fout_class = DictWriter(h, fieldnames=list(header), delimiter='\t')
+                fout_class.writeheader()
+            for iso, hit in isoforms_info.items():
+                fout_class.writerow(hit.as_dict())
+                # Kept for the files written after the classification
+                if args.include_ORF or args.isoform_hits:
+                    output_info[iso] = IsoformOutputInfo(hit, args.isoform_hits)
+                if omit_short and hit.refLen != 'NA' and int(hit.refLen) <= int(args.min_ref_len):
+                    omitted[iso] = hit
+    if fout_class is None:
+        # No isoform: fails as writing the classification of no isoform always did
+        write_classification_output({}, outputClassPath)
+    if n_missing_fl > 0:
+        qc_logger.warning(f"{n_missing_fl} isoforms not found in FL count file. Assigned counts as 0.")
+
+    # Write corrected GTF with CDS
+    if args.include_ORF:
+        write_collapsed_GFF_with_CDS(output_info, corrGTF, corrCDS_GTF_GFF)
+
+    # Now that RTS info is obtained, we can write the final junctions.txt
+    write_junction_output(outputJuncPath, RTS_info, fields_junc_cur)
+
+    #write omitted isoforms if requested minimum reference length is more than 0
+    if omit_short:
+        write_omitted_isoforms(omitted, args.dir, args.output, args.min_ref_len, args.is_fusion)
+
+    #isoform hits to file if requested
+    if args.isoform_hits:
+        write_isoform_hits(args.dir, args.output,
+                           {iso: info for iso, info in output_info.items() if iso not in omitted})
+
+    for path in groups:
+        os.remove(path)
 
 
 ### IsoAnnot Lite implementation

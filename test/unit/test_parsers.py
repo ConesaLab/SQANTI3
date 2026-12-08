@@ -8,6 +8,10 @@ main_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
 sys.path.insert(0, main_path)
 from src.parsers import extract_variables, isoforms_parser, parse_corrORF, parse_TD2, reference_parser, parse_counts
 from src.parsers import IndexedGenome, find_reference_cache, read_genome, reference_cache_paths
+from src.parsers import (CachedReference, InMemoryReference, build_reference_dicts, chromosome_reference,
+                         genepred_chromosome_offsets, isoforms_of_chromosome, reference_by_chromosome,
+                         reference_sections)
+from src.qc_classes import genePredRecord
 import shutil, random
 from bx.intervals.intersection import IntervalTree
 
@@ -185,6 +189,68 @@ class TestReferenceCache:
             os.chmod(os.path.dirname(gtf), 0o755)
         assert not os.path.exists(gtf + ".sqanti3_cache")
         assert find_reference_cache(gtf, out_dir) == os.path.join(out_dir, "test_reference.gtf.sqanti3_cache")
+
+
+class TestReferenceByChromosome:
+    """Each chromosome of the reference, read alone, gives the structures of the whole parse."""
+
+    @staticmethod
+    def part_of(reference, chrom):
+        """The whole-reference structures of one chromosome and its genes, with set orders."""
+        refs_1exon, refs_exons, junctions_by_chr, junctions_by_gene, start_ends = reference
+        trees = [[(r.id, r.txStart, r.exonStarts, r.exonEnds, r.gene) for r in refs[chrom].find(0, 10**9)]
+                 if chrom in refs else None for refs in (refs_1exon, refs_exons)]
+        junctions = ({key: value for key, value in junctions_by_chr[chrom].items() if key != 'da_tree'},
+                     junctions_by_chr[chrom]['da_tree'].find(0, 10**9)) if chrom in junctions_by_chr else None
+        genes = {r[4] for tree in trees if tree for r in tree}
+        gene_junctions = {gene: list(junctions_by_gene[gene]) for gene in genes if gene in junctions_by_gene}
+        gene_ends = {gene: (list(start_ends[gene]['begin']), list(start_ends[gene]['end'])) for gene in genes}
+        return trees, junctions, gene_junctions, gene_ends
+
+    def test_cache_sections_match_the_whole_reference(self, tmp_path):
+        gtf = tmp_path / "test_reference.gtf"
+        shutil.copy(os.path.join(main_path, "test/test_data/reference/test_reference.gtf"), gtf)
+        (tmp_path / "logs").mkdir()
+        whole = reference_parser(str(gtf), str(tmp_path), "a", ["chr22"])
+        by_chrom = reference_by_chromosome(str(gtf), str(tmp_path), "b", ["chr22"])
+        assert isinstance(by_chrom, CachedReference)
+        assert by_chrom.chromosomes == ["chr22"]
+        assert self.part_of(by_chrom.load("chr22"), "chr22") == self.part_of(whole, "chr22")
+        assert by_chrom.load("chrNone") == ({}, {}, {}, {}, {})
+        with open(tmp_path / "refAnnotation_a.genePred") as a, open(tmp_path / "refAnnotation_b.genePred") as b:
+            assert a.read() == b.read()
+
+    def test_gene_on_two_chromosomes(self):
+        lines = ["t1\tchrA\t+\t100\t500\t100\t100\t2\t100,300,\t200,500,\t0\tG",
+                 "t2\tchrB\t+\t1000\t1900\t1000\t1000\t3\t1000,1300,1700,\t1200,1500,1900,\t0\tG",
+                 "t3\tchrB\t-\t50\t80\t50\t50\t1\t50,\t80,\t0\tH",
+                 "t4\tchrA\t+\t90\t500\t90\t90\t2\t90,300,\t200,500,\t0\tG"]
+        records = [genePredRecord.from_line(line) for line in lines]
+        whole = build_reference_dicts(records)
+        sections = reference_sections(records)
+        in_memory = InMemoryReference(records)
+        assert list(sections) == in_memory.chromosomes == ["chrA", "chrB"]
+        for chrom in ("chrA", "chrB"):
+            expected = self.part_of(whole, chrom)
+            assert self.part_of(chromosome_reference(chrom, sections[chrom]), chrom) == expected
+            assert self.part_of(in_memory.load(chrom), chrom) == expected
+        # The junctions and ends of G come from both chromosomes
+        assert len(chromosome_reference("chrA", sections["chrA"])[3]["G"]) == 3
+        assert chromosome_reference("chrB", sections["chrB"])[4]["G"]["begin"] == {90, 100, 1000}
+
+    def test_query_read_by_chromosome(self, tmp_path):
+        genepred = tmp_path / "query.genePred"
+        genepred.write_text("q1\tchr2\t+\t500\t600\t500\t500\t1\t500,\t600,\n"
+                            "q2\tchr1\t+\t300\t400\t300\t300\t1\t300,\t400,\n"
+                            "q3\tchr2\t-\t100\t200\t100\t100\t1\t100,\t200,\n"
+                            "q4\tchr2\t+\t100\t250\t100\t100\t1\t100,\t250,\n"
+                            "\n"
+                            "q5\tchr3\t+\t1\t50\t1\t1\t1\t1,\t50,\n")
+        whole = isoforms_parser(str(genepred))
+        offsets = genepred_chromosome_offsets(str(genepred))
+        assert list(offsets) == list(whole) == ["chr2", "chr1"]
+        for chrom, positions in offsets.items():
+            assert [r.id for r in isoforms_of_chromosome(str(genepred), positions)] == [r.id for r in whole[chrom]]
 
 
 class TestReadGenome:

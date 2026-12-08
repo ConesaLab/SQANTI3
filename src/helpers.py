@@ -332,6 +332,11 @@ def get_pickle_filename(outdir, prefix):
     pklFilePath = pklPathPrefix + ".isoforms_info.pkl"
     return pklFilePath
 
+
+def get_spill_dir(outdir, prefix):
+    """Temporary folder of the classified isoforms of a run, one file per chromosome."""
+    return os.path.join(os.path.abspath(outdir), prefix + "_classified_by_chromosome")
+
 def get_omitted_name(outdir, prefix):
     corrPathPrefix = os.path.abspath(os.path.join(outdir, prefix))
     omitted_name = corrPathPrefix + "_omitted_due_to_min_ref_len.txt"
@@ -605,16 +610,34 @@ def predictORF(outdir, include_ORF, orf_input, corrFASTA, corrORF, psauron_thr, 
     return(cdsDict)
 
 
-def rename_novel_genes(isoform_info,novel_gene_prefix=None):
+# Structural categories whose isoforms get a novel gene of their own
+NOVEL_GENE_CATEGORIES = ("intergenic", "genic_intron")
+
+
+def novel_gene_name(novel_gene_index: int, novel_gene_prefix: str | None = None) -> str:
     """
-    Rename novel genes to be "novel_X" where X is a number
+    Name of the novel gene number novel_gene_index.
+
+    :param novel_gene_index: 1-based number of the novel gene, in output order
+    :param novel_gene_prefix: optional prefix after "novelGene_"
+    :return: the gene name
     """
-    novel_gene_index= 1
+    prefix = f'novelGene_{novel_gene_prefix}_' if novel_gene_prefix is not None else 'novelGene_'
+    result = f'{prefix}{novel_gene_index}'
+
+    return result
+
+
+def rename_novel_genes(isoform_info,novel_gene_prefix=None,first_index=1):
+    """
+    Rename novel genes to be "novel_X" where X is a number, from first_index on (later
+    batches of isoforms go on with the numbers of the earlier ones)
+    """
+    novel_gene_index= first_index
     for isoform_hit in isoform_info.values():
-        if isoform_hit.structural_category in ("intergenic", "genic_intron"):
+        if isoform_hit.structural_category in NOVEL_GENE_CATEGORIES:
             # Liz: I don't find it necessary to cluster these novel genes. They should already be always non-overlapping.
-            prefix = f'novelGene_{novel_gene_prefix}_' if novel_gene_prefix is not None else 'novelGene_'
-            isoform_hit.genes = [f'{prefix}{novel_gene_index}']
+            isoform_hit.genes = [novel_gene_name(novel_gene_index, novel_gene_prefix)]
             isoform_hit.transcripts = ['novel']
             novel_gene_index += 1
     return isoform_info
