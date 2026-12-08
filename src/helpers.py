@@ -454,7 +454,8 @@ def sequence_correction(
     aligned: bool = False,
     minimap2_preset: str = "splice",
     minimap2_args: str = "",
-    minimap2_index: Optional[str] = None
+    minimap2_index: Optional[str] = None,
+    write_fasta: bool = True
     ) -> None:
     """
     Use the reference genome to correct the sequences (unless a pre-corrected GTF is given)
@@ -463,6 +464,7 @@ def sequence_correction(
     aligned: isoforms is a BAM/SAM with the sequences already aligned to the genome
     minimap2_preset, minimap2_args, minimap2_index: minimap2 options (--minimap2_preset,
     --minimap2_args, --minimap2_index)
+    write_fasta: with a GTF as input, write the corrected FASTA (needs_corrected_fasta)
     """
     qc_logger.info("**** Correcting sequences")
     corrGTF, corrSAM, corrFASTA, _ , _ = get_corr_filenames(outdir, output)
@@ -513,9 +515,10 @@ def sequence_correction(
                 qc_logger.info("Indels will be not calculated since you ran SQANTI3 without alignment step (SQANTI3 with gtf format as transcriptome input).")
 
             # GTF to FASTA
-            cmd = f"{GFFREAD_PROG} {corrGTF}.tmp -g {genome} -w {corrFASTA}"
-            logFile = f"{outdir}/logs/gtf2fasta.log"
-            run_command(cmd,qc_logger,logFile,description="Converting corrected GTF to FASTA")
+            if write_fasta:
+                cmd = f"{GFFREAD_PROG} {corrGTF}.tmp -g {genome} -w {corrFASTA}"
+                logFile = f"{outdir}/logs/gtf2fasta.log"
+                run_command(cmd,qc_logger,logFile,description="Converting corrected GTF to FASTA")
         # Final step of converting the GFF3 to GTF or normalizing the GTF
         cmd = f"{GFFREAD_PROG} {corrGTF}.tmp -T -o {corrGTF}"
         logFile= f"{outdir}/logs/normalize_gtf.log"
@@ -525,6 +528,21 @@ def sequence_correction(
         except OSError as e:
             qc_logger.error(f"Error removing temporary file: {e}")
             raise
+
+def needs_corrected_fasta(args) -> bool:
+    """
+    Whether the run writes the corrected FASTA. With --classification_only it is only written
+    when Kallisto quantifies the short reads against it (--short_reads without --expression);
+    a FASTA/FASTQ or BAM/SAM input always gives it, as the alignment is corrected with it.
+
+    :param args: QC arguments
+    :return: True if the corrected FASTA is written
+    """
+    result = (not args.classification_only
+              or (args.short_reads is not None and args.expression is None))
+
+    return result
+
 
 def filter_gtf(isoforms: str, corrGTF, badstrandGTF, genome_dict: Dict[str, str]) -> None:
     try:

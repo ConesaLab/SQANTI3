@@ -270,6 +270,15 @@ class JunctionWriter(object):
         self.writer.writerow([row.get(name, '') for name in self.fieldnames])
 
 
+class JunctionRows(list):
+    """
+    Takes the junction rows of write_junction_info in a list instead of writing them, so that
+    --classification_only summarises the junctions of each isoform (isoforms_junctions) without
+    writing the junctions file.
+    """
+    writerow = list.append
+
+
 def write_junction_info(trec, junctions_by_chr, accepted_canonical_sites, indelInfo, genome_dict,
                         fout, covInf=None, covNames=None, phyloP_reader=None):
     """

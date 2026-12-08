@@ -59,6 +59,7 @@ def qc_argparse():
     apout.add_argument('-d','--dir',  default='./sqanti3_results', help='Directory for output files. (Default: Directory where the script was run.)')
     apout.add_argument("--saturation", action="store_true", default=False, help='Include saturation curves into report')
     apout.add_argument("--report", choices=['html', 'pdf', 'both', 'skip'], default='html', help=f"Select report format: {', '.join(['html', 'pdf', 'both', 'skip'])} (default: %(default)s)")
+    apout.add_argument('--classification_only', action='store_true', help='Only write the classification (and the corrected GTF): no junctions file, RT-switching, corrected FASTA (unless Kallisto needs it) or report. The junction summary columns of the classification are still computed; RTS_stage is NA. Not compatible with --include_ORF, --isoAnnotLite or --tusco')
     apout.add_argument('--isoform_hits' , action='store_true', help=' Report all FSM/ISM isoform hits in a separate file')
     apout.add_argument('--ratio_TSS_metric' , choices=['max', 'mean', 'median', '3quartile'], default='max', help=' Define which statistic metric should be reported in the ratio_TSS column (default: %(default)s)')
 

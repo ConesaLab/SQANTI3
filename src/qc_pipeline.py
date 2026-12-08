@@ -15,7 +15,7 @@ from src.qc_output import (
 from src.helpers import (
     get_corr_filenames, get_class_junc_filenames, get_spill_dir, rename_novel_genes,
     novel_gene_name, NOVEL_GENE_CATEGORIES,
-    sequence_correction, predictORF, get_corr_bam_name, sort_and_index_alignment
+    sequence_correction, needs_corrected_fasta, predictORF, get_corr_bam_name, sort_and_index_alignment
     )
 from src.parsers import (
     get_fusion_component, reference_by_chromosome, read_genome
@@ -58,7 +58,8 @@ def run(args, genome_dict=None, reference=None):
                         gmap_index=args.gmap_index, annotation=args.refGTF,
                         strand_source=args.strand_source, aligned=args.aligned,
                         minimap2_preset=args.minimap2_preset, minimap2_args=args.minimap2_args,
-                        minimap2_index=args.minimap2_index)
+                        minimap2_index=args.minimap2_index,
+                        write_fasta=needs_corrected_fasta(args))
     
     cdsDict = predictORF(args.dir, args.include_ORF, args.orf_input, 
                          corrFASTA, corrORF,args.psauron_threshold, args.cpus)
@@ -107,7 +108,8 @@ def run(args, genome_dict=None, reference=None):
         corrgenPred, reference, genome_dict, indelsJunc, indelsTotal, cdsDict,
         outputJuncPath, fusion_components, isoform_hits_name,
         SJcovNames, SJcovInfo, fields_junc_cur, ratio_TSS_dict, cage_peak_obj,
-        polya_peak_obj, polyA_motif_list, phyloP_reader, spill_dir)
+        polya_peak_obj, polyA_motif_list, phyloP_reader, spill_dir,
+        write_junctions=not args.classification_only)
 
 
     qc_logger.info(f"Number of classified isoforms: {spilled['n_isoforms']}")
@@ -190,10 +192,12 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
     else:
         qc_logger.info("Full-length read abundance files not provided.")
 
-    ## RT-switching computation
-    qc_logger.info("RT-switching computation")
-    RTS_info = process_rts_by_chromosome(outputJuncPath, args.refFasta, genome_dict, junction_ranges)
-    qc_logger.info(f"After RTS classification: {n_isoforms}")
+    ## RT-switching computation (it needs the junction table; RTS_stage is NA without it)
+    RTS_info = None
+    if not args.classification_only:
+        qc_logger.info("RT-switching computation")
+        RTS_info = process_rts_by_chromosome(outputJuncPath, args.refFasta, genome_dict, junction_ranges)
+        qc_logger.info(f"After RTS classification: {n_isoforms}")
 
     #### qc_logger.infoing output file:
     qc_logger.info("Writing output files")
@@ -211,7 +215,8 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
                                     if hit.structural_category in NOVEL_GENE_CATEGORIES)
             for iso, hit in isoforms_info.items():
                 hit.FSM_class = gene_class_map[hit.geneName()]
-                hit.RTS_stage = "TRUE" if iso in RTS_info else "FALSE"
+                if RTS_info is not None:
+                    hit.RTS_stage = "TRUE" if iso in RTS_info else "FALSE"
             if fl_counts is not None:
                 n_missing_fl += apply_full_length_counts(fl_counts, isoforms_info)
             assign_expression(isoforms_info, exp_dict, gene_exp_dict)
@@ -239,7 +244,8 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
         write_collapsed_GFF_with_CDS(output_info, corrGTF, corrCDS_GTF_GFF)
 
     # Now that RTS info is obtained, we can write the final junctions.txt
-    write_junction_output(outputJuncPath, RTS_info, fields_junc_cur)
+    if not args.classification_only:
+        write_junction_output(outputJuncPath, RTS_info, fields_junc_cur)
 
     #write omitted isoforms if requested minimum reference length is more than 0
     if omit_short:
