@@ -18,7 +18,8 @@ from src.qc_output import (
 from src.helpers import (
     get_corr_filenames, get_class_junc_filenames, get_spill_dir, rename_novel_genes,
     novel_gene_name,
-    sequence_correction, needs_corrected_fasta, predictORF, get_corr_bam_name, sort_and_index_alignment
+    sequence_correction, needs_corrected_fasta, needs_corrected_gtf, predictORF, get_corr_bam_name,
+    sort_and_index_alignment
     )
 from src.parsers import (
     get_fusion_component, reference_by_chromosome, read_genome
@@ -102,6 +103,10 @@ def run(args, genome_dict=None, reference=None):
     ratio_TSS_dict = TSS_ratio_calculation(args.SR_bam, args.short_reads, star_out,
                                            star_index, corrGTF, args.ratio_TSS_metric, args.dir,
                                            args.cpus, args.bam_index_dir)
+    # Nothing else reads the corrected GTF when it is not kept (SQANTI-reads): remove it now,
+    # as it is as large as the SAM on millions of reads, instead of after the classification
+    if not needs_corrected_gtf(args):
+        os.remove(corrGTF)
     cage_peak_obj = read_CAGE_peaks(args.CAGE_peak)
     polya_peak_obj = read_polyA_peaks(args.polyA_peak)
     polyA_motif_list = read_polyA_motifs(args.polyA_motif_list)

@@ -562,8 +562,8 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     write_fasta = needs_corrected_fasta(args)
     if write_fasta:
         f_fasta = open(corrFASTA, 'w')
-    # SQANTI-reads reads no corrected GTF: the GTFs of the chunks (as large as the junction
-    # table on millions of reads) are then only removed
+    # SQANTI-reads reads no corrected GTF: each chunk then removed its GTF (as large as the
+    # junction table on millions of reads) once its genePred was made
     write_gtf = needs_corrected_gtf(args)
     if write_gtf:
         f_gtf = open(corrGTF, 'w')
@@ -585,7 +585,7 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
             with open(_orf) as h: shutil.copyfileobj(h, f_faa)
         if write_gtf:
             with open(_gtf) as h: shutil.copyfileobj(h, f_gtf)
-        os.remove(_gtf)
+            os.remove(_gtf)
         if write_fasta:
             with open(_fasta) as h: shutil.copyfileobj(h, f_fasta)
             os.remove(_fasta)

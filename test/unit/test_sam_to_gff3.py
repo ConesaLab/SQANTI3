@@ -2,7 +2,8 @@
 test_sam_to_gff3.py
 
 Unit tests for the SAM to GFF3 converter (convert_sam_to_gff3), its
-parallel blocks, the strand of each transcript (transcript_strand) and the
+parallel blocks, its output to a stream and through gffread to GTF
+(convert_sam_to_gtf), the strand of each transcript (transcript_strand) and the
 strand used by err_correct.
 
 Version: 1.0
@@ -10,6 +11,8 @@ Author: Adrian Berenguer-Agustí (I2SysBio-CSIC)
 Date: 2026-12-06
 """
 import os
+import shutil
+import subprocess
 import sys
 from collections import Counter
 
@@ -26,6 +29,7 @@ from src.utilities.cupcake.io.BioReaders import (
     GMAPSAMRecord,
     transcript_strand,
 )
+from src import helpers
 from src.utilities.cupcake.sequence import sam_to_gff3
 from src.utilities.cupcake.sequence.err_correct_w_genome import err_correct
 
@@ -143,6 +147,33 @@ class TestConvertSamToGff3:
                 if not line.startswith("#")} == {"+"}
         assert {line.split("\t")[6] for line in flag.read_text().splitlines()[1:]
                 if not line.startswith("#")} == {"-"}
+
+    def test_stream_gives_the_same_output(self, tmp_path):
+        sam = _write_sam(tmp_path / "in.sam", SAM_RECORDS)
+        to_file = tmp_path / "file.gff3"
+        to_stream = tmp_path / "stream.gff3"
+        sam_to_gff3.convert_sam_to_gff3(sam, str(to_file), source="test")
+        with open(to_stream, "w") as out:
+            assert sam_to_gff3.convert_sam_to_gff3(
+                sam, str(tmp_path / "blocks.gff3"), source="test", out=out) == 1
+        assert to_stream.read_text() == to_file.read_text()
+        assert not (tmp_path / "blocks.gff3").exists()
+        assert not [f for f in os.listdir(tmp_path) if ".part" in f]
+
+    @pytest.mark.skipif(shutil.which("gffread") is None, reason="needs gffread")
+    def test_gtf_through_pipe_as_from_file(self, tmp_path):
+        sam = _write_sam(tmp_path / "in.sam", SAM_RECORDS * 3)
+        gff3 = tmp_path / "in.gff3"
+        sam_to_gff3.convert_sam_to_gff3(sam, str(gff3), source="test")
+        from_file = tmp_path / "from_file.gtf"
+        subprocess.run(["gffread", str(gff3), "-T", "-o", str(from_file)], check=True)
+        through_pipe = tmp_path / "through_pipe.gtf"
+        n_unmapped = helpers.convert_sam_to_gtf(
+            sam, str(through_pipe), "test", 2, "tag", str(tmp_path / "logs/gffread.log"))
+        assert n_unmapped == 3
+        assert through_pipe.read_bytes() == from_file.read_bytes()
+        assert sorted(os.listdir(tmp_path)) == [
+            "from_file.gtf", "in.gff3", "in.sam", "logs", "through_pipe.gtf"]
 
     def test_empty_input(self, tmp_path):
         sam = tmp_path / "empty.sam"

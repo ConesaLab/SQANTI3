@@ -17,7 +17,8 @@ from src.utilities.cupcake.sequence.err_correct_w_genome import err_correct
 from src.utilities.cupcake.sequence.sam_to_gff3 import convert_sam_to_gff3
 
 from src.config import seqid_rex1, seqid_rex2, seqid_fusion
-from src.commands import get_aligner_command, GFFREAD_PROG, SAMTOOLS_PROG, run_command, run_td2
+from src.commands import (get_aligner_command, GFFREAD_PROG, SAMTOOLS_PROG, run_command, run_td2,
+                          KILLED_EXIT_CODE, killed_by_sigkill)
 from src.parsers import parse_TD2, parse_corrORF
 from src.module_logging import qc_logger
 
@@ -721,8 +722,8 @@ def sequence_correction(
                 err_correct(genome, corrSAM, corrFASTA, genome_dict=genome_dict, strand_source=strand_source)
                 qc_logger.debug(f"The corrected fasta file has been written to: {corrFASTA}")
             # convert SAM to GFF --> GTF
-            n_skipped = convert_sam_to_gff3(corrSAM, f'{corrGTF}.tmp', source=os.path.basename(genome).split('.')[0],
-                                            cpus=n_cpu, strand_source=strand_source)  # convert SAM to GFF3
+            n_skipped = convert_sam_to_gtf(corrSAM, corrGTF, os.path.basename(genome).split('.')[0],
+                                           n_cpu, strand_source, f"{outdir}/logs/normalize_gtf.log")
             qc_logger.info(f"Skipped {n_skipped} unmapped SAM records when converting the alignments to GTF.")
         else:
             qc_logger.info("Skipping aligning of sequences because GTF file was provided.")
@@ -735,15 +736,54 @@ def sequence_correction(
                 cmd = f"{GFFREAD_PROG} {corrGTF}.tmp -g {genome} -w {corrFASTA}"
                 logFile = f"{outdir}/logs/gtf2fasta.log"
                 run_command(cmd,qc_logger,logFile,description="Converting corrected GTF to FASTA")
-        # Final step of converting the GFF3 to GTF or normalizing the GTF
-        cmd = f"{GFFREAD_PROG} {corrGTF}.tmp -T -o {corrGTF}"
-        logFile= f"{outdir}/logs/normalize_gtf.log"
-        run_command(cmd,qc_logger,logFile, description="converting SAM to GTF")
+            # Final step of normalizing the GTF
+            cmd = f"{GFFREAD_PROG} {corrGTF}.tmp -T -o {corrGTF}"
+            logFile= f"{outdir}/logs/normalize_gtf.log"
+            run_command(cmd,qc_logger,logFile, description="converting SAM to GTF")
+            try:
+                os.remove(f'{corrGTF}.tmp')
+            except OSError as e:
+                qc_logger.error(f"Error removing temporary file: {e}")
+                raise
+
+def convert_sam_to_gtf(corrSAM: str, corrGTF: str, source: str, cpus: int, strand_source: str,
+                       log_file: str) -> int:
+    """
+    Convert the primary alignments of the SAM into the corrected GTF: SAM to GFF3, then
+    gffread -T. The GFF3 is written to the input pipe of gffread instead of a file. gffread
+    reads it whole before writing the sorted GTF, so each block of the GFF3 is removed before
+    the GTF is written and the two (each about as large as the SAM on millions of reads) do not
+    take disk space at the same time. The GTF is the same as from a GFF3 file.
+
+    :param corrSAM: SAM with the alignments
+    :param corrGTF: GTF to write
+    :param source: source column of the GFF3 (the name of the genome)
+    :param cpus: processes that convert blocks of the SAM in parallel
+    :param strand_source: "tag" or "flag" (see convert_sam_to_gff3)
+    :param log_file: log of gffread
+    :return: number of unmapped SAM records skipped
+    :raises SystemExit: if gffread fails (KILLED_EXIT_CODE if it was killed out of memory)
+    """
+    os.makedirs(os.path.dirname(log_file), exist_ok=True)
+    n_skipped = None
+    with open(log_file, 'w') as log:
+        gffread = subprocess.Popen([GFFREAD_PROG, '-', '-T', '-o', corrGTF], stdin=subprocess.PIPE,
+                                   stdout=log, stderr=subprocess.STDOUT, encoding="utf-8")
         try:
-            os.remove(f'{corrGTF}.tmp')
-        except OSError as e:
-            qc_logger.error(f"Error removing temporary file: {e}")
-            raise
+            n_skipped = convert_sam_to_gff3(corrSAM, f'{corrGTF}.tmp', source=source, cpus=cpus,
+                                            strand_source=strand_source, out=gffread.stdin)
+            gffread.stdin.close()
+        except BrokenPipeError:
+            # gffread ended before reading the whole GFF3: its exit code is reported below
+            qc_logger.error("gffread stopped reading the GFF3 converted from the SAM")
+        returncode = gffread.wait()
+    if returncode != 0 or n_skipped is None:
+        qc_logger.error(f"Something went wrong during converting SAM to GTF (gffread exit code "
+                        f"{returncode})")
+        qc_logger.error(f"For more info, check {log_file}")
+        sys.exit(KILLED_EXIT_CODE if killed_by_sigkill(returncode) else 1)
+
+    return n_skipped
 
 def needs_corrected_fasta(args) -> bool:
     """
@@ -765,13 +805,14 @@ def needs_corrected_fasta(args) -> bool:
 
 def needs_corrected_gtf(args) -> bool:
     """
-    Whether the corrected GTFs of the chunks are combined into the corrected GTF of the run.
-    Without alignment_outputs (the QC of a sample in SQANTI-reads, which takes the junction
-    chains of the reads from the junction table) it is not, unless a step after the chunks
-    reads it: the GFF with CDS (ORF prediction), IsoAnnot Lite or the TUSCO report.
+    Whether the corrected GTF is kept: by a chunk until the chunks are combined into the
+    corrected GTF of the run, or by a run without chunks. Without alignment_outputs (the QC of
+    a sample in SQANTI-reads, which takes the junction chains of the reads from the junction
+    table) it is removed once its genePred is made, unless a later step reads it: the GFF with
+    CDS (ORF prediction), IsoAnnot Lite or the TUSCO report.
 
     :param args: QC arguments
-    :return: True if the corrected GTF of the run is written
+    :return: True if the corrected GTF is kept
     """
     result = (getattr(args, 'alignment_outputs', True) or args.include_ORF
               or getattr(args, 'isoAnnotLite', False) or bool(getattr(args, 'tusco', None)))

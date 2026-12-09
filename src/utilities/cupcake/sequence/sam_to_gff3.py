@@ -294,7 +294,7 @@ def _copy_renaming_duplicates(part_filename: str, out, duplicated: set[int],
             out.write("\t".join(fields))
 
 
-def convert_sam_to_gff3(sam_filename, output_gff3, source, cpus=1, strand_source="tag"):
+def convert_sam_to_gff3(sam_filename, output_gff3, source, cpus=1, strand_source="tag", out=None):
     """
     Convert the primary alignments of a SAM file into GFF3 (one gene and its
     exons per alignment). The SAM is split into byte ranges that are
@@ -303,6 +303,9 @@ def convert_sam_to_gff3(sam_filename, output_gff3, source, cpus=1, strand_source
 
     :param strand_source: "tag" orients each transcript with the ts (minimap2)
         or XS tag and falls back to the SAM flag; "flag" always uses the flag.
+    :param out: open text stream (e.g. the input pipe of gffread) to write the
+        GFF3 to instead of the file output_gff3, whose name then only places the
+        temporary blocks
     :return: number of unmapped records skipped
     """
     size = os.path.getsize(sam_filename)
@@ -324,15 +327,17 @@ def convert_sam_to_gff3(sam_filename, output_gff3, source, cpus=1, strand_source
     unique_ids, counts = np.unique(ids, return_counts=True)
     duplicated = set(unique_ids[counts > 1].tolist())
     seen = Counter()
-    with open(output_gff3, "w") as out:
-        out.write("##gff-version 3\n")
-        for part in parts:
-            if duplicated:
-                _copy_renaming_duplicates(part, out, duplicated, seen)
-            else:
-                with open(part) as f:
-                    shutil.copyfileobj(f, out)
-            os.remove(part)
+    gff3 = open(output_gff3, "w") if out is None else out
+    gff3.write("##gff-version 3\n")
+    for part in parts:
+        if duplicated:
+            _copy_renaming_duplicates(part, gff3, duplicated, seen)
+        else:
+            with open(part) as f:
+                shutil.copyfileobj(f, gff3)
+        os.remove(part)
+    if out is None:
+        gff3.close()
 
     return sum(n_unmapped for n_unmapped, _ in results)
 
