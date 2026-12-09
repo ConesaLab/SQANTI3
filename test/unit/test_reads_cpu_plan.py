@@ -5,11 +5,12 @@ Unit tests for the way SQANTI-reads shares its CPUs among the samples
 (sample_cpu_plan, thread_jobs, the -j/-n parser) and for run_workers,
 which runs the samples and the chunks in their own processes.
 
-Version: 1.1
+Version: 1.2
 Author: Adrian Berenguer-Agustí (I2SysBio-CSIC)
 Date: 2026-12-09
 """
 import argparse
+import logging
 import os
 import signal
 import sys
@@ -22,7 +23,8 @@ sys.path.insert(0, main_path)
 
 import sqanti3_reads
 from sqanti3_reads import sample_cpu_plan, thread_jobs
-from src.parallel import run_workers
+from src.commands import KILLED_EXIT_CODE, run_command
+from src.parallel import WorkerKilledError, run_workers
 from src.reads_argparse import auto_or_positive_int
 
 
@@ -115,3 +117,26 @@ class TestRunWorkers:
         workers = [("oom", _kill_self, ())]
         with pytest.raises(RuntimeError, match=r"oom \(exit code -9\)"):
             run_workers(workers, 1, shared_inputs=True)
+
+    def test_killed_worker_is_told_apart(self):
+        # Killed by SIGKILL (-9), or passing on 137 from its own killed worker
+        for target in (_kill_self, _exit_killed):
+            with pytest.raises(WorkerKilledError):
+                run_workers([("oom", target, ())], 1, shared_inputs=True)
+
+    def test_other_failure_is_not_a_kill(self):
+        with pytest.raises(RuntimeError) as error:
+            run_workers([("bad", _fail, ())], 1, shared_inputs=True)
+        assert not isinstance(error.value, WorkerKilledError)
+
+
+def _exit_killed():
+    """Worker that ends with the exit code of a killed process (137)."""
+    sys.exit(KILLED_EXIT_CODE)
+
+
+def test_killed_command_exits_137(tmp_path):
+    """A command killed by SIGKILL (as the kernel does out of memory) ends the run with 137."""
+    with pytest.raises(SystemExit) as error:
+        run_command("kill -9 $$", logging.getLogger("test"), str(tmp_path / "logs" / "kill.log"))
+    assert error.value.code == KILLED_EXIT_CODE

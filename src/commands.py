@@ -3,6 +3,7 @@ import os
 import sys
 import shlex
 import shutil
+import signal
 import subprocess
 import platform
 
@@ -11,6 +12,24 @@ from src.logging_config import MAIN_LOGGING_CONFIG
 from src.config import utilitiesPath
 
 sys.path.insert(0, utilitiesPath)
+
+# Exit code of a run when one of its processes was killed by SIGKILL, which the kernel sends when
+# the job passes its memory limit: that of a shell whose command was killed so (128 + 9), so that
+# a wrapper (Nextflow, SLURM...) can retry the run with more memory
+KILLED_EXIT_CODE = 128 + signal.SIGKILL
+
+
+def killed_by_sigkill(exit_code: int | None) -> bool:
+    """
+    Tell whether a process ended killed by SIGKILL, as the kernel kills one out of memory: Python
+    reports it as -9, and a shell that ran it as 137.
+
+    :param exit_code: exit code of the process (returncode or Process.exitcode)
+    :return: True if the process was killed by SIGKILL
+    """
+    result = exit_code in (-signal.SIGKILL, KILLED_EXIT_CODE)
+
+    return result
 
 GMAP_CMD = "gmap --cross-species -n 1 --max-intronlength-middle=2000000 --max-intronlength-ends=2000000 -L 3000000 -f samse -t {cpus} -D {dir} -d {name} -z sense_force {i} > {o}"
 # -G 2000000 matches GMAP's max intron length. With minimap2's 200 kb default, transcripts with
@@ -248,6 +267,10 @@ def run_command(cmd,logger,out_file='log/program.log',description="command execu
         if fail_ok:
             logger.warning(f"Continuing despite failure in {description}.")
             return -1
+        elif killed_by_sigkill(e.returncode):
+            logger.error(f"The command was killed by SIGKILL, most likely because the job ran out "
+                         f"of memory. Exiting with code {KILLED_EXIT_CODE}")
+            sys.exit(KILLED_EXIT_CODE)
         else:
             sys.exit(1)
     except BrokenPipeError as e:

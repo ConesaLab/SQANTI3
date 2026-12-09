@@ -7,10 +7,13 @@
 
 import os
 import shutil
+import sys
 # Import SQANTI3 modules
 from src.qc_argparse import qc_argparse
 from src.qc_pipeline import run
-from src.parallel import read_shared_inputs, split_input_run, combine_split_runs, get_split_dir
+from src.parallel import (read_shared_inputs, split_input_run, combine_split_runs, get_split_dir,
+                          WorkerKilledError)
+from src.commands import KILLED_EXIT_CODE
 from src.config import __version__
 from src.argparse_utils import qc_args_validation
 from src.logging_config import qc_art, art_logger
@@ -63,7 +66,13 @@ def run_qc(args, genome_dict=None, reference=None):
 def main():
     art_logger.info(qc_art())
     args = qc_argparse().parse_args()
-    run_qc(args)
+    # A chunk killed for lack of memory gives the exit code of a killed process, so that a
+    # wrapper can tell it from other errors and retry with more memory
+    try:
+        run_qc(args)
+    except WorkerKilledError as error:
+        qc_logger.error(f"{error} Exiting with code {KILLED_EXIT_CODE}")
+        sys.exit(KILLED_EXIT_CODE)
 
 if __name__ == "__main__":
     main()

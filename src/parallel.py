@@ -17,6 +17,7 @@ from src.helpers import (
     align_isoforms, alignment_sam_lines, AlignmentGenomeCheck, without_sequence, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, 
     get_supplementary_name, get_unmapped_name, get_corr_bam_name, needs_corrected_fasta, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
 from src.qc_output import cleanup, generate_report, generate_tusco_report
+from src.commands import killed_by_sigkill
 from src.module_logging import qc_logger
 
 # TODO: Create a special logging for the parallelization, to handle the individual logs of the splits into  their own files
@@ -242,6 +243,10 @@ def available_cpu_count():
         result = psutil.cpu_count(logical=True) or 1
     return result
 
+class WorkerKilledError(RuntimeError):
+    """A worker of run_workers was killed by SIGKILL, most likely for lack of memory."""
+
+
 def run_workers(workers, max_workers, shared_inputs):
     """
     Run each worker in its own process, at most max_workers at the same time,
@@ -253,9 +258,10 @@ def run_workers(workers, max_workers, shared_inputs):
     :param shared_inputs: whether the workers share inputs already read by this
                           process (forked workers); otherwise each reads its own
                           and the launches are spaced to let memory settle
-    :raises RuntimeError: if any worker ends with a non-zero exit code. The message gives the
-        exit code of each failed worker: -9 is a worker killed by SIGKILL, which the kernel
-        sends when the job runs out of memory
+    :raises WorkerKilledError: if any worker was killed by SIGKILL, which the kernel sends when
+        the job runs out of memory (exit code -9, or 137 from a worker that passes it on)
+    :raises RuntimeError: if any other worker ends with a non-zero exit code. The message gives
+        the exit code of each failed worker
     """
     pending = list(workers)
     active = []
@@ -281,10 +287,15 @@ def run_workers(workers, max_workers, shared_inputs):
             # again at least every second
             wait([p.sentinel for _, p in active], timeout=1)
     failed = []
+    killed = False
     for label, p in launched:
         p.join()
         if p.exitcode != 0:
             failed.append(f"{label} (exit code {p.exitcode})")
+            killed = killed or killed_by_sigkill(p.exitcode)
+    if killed:
+        raise WorkerKilledError(f"These runs failed: {', '.join(failed)}. See their logs. A worker "
+                                f"was killed by SIGKILL, most likely for lack of memory.")
     if failed:
         raise RuntimeError(f"These runs failed: {', '.join(failed)}. See their logs.")
 
