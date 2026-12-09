@@ -26,7 +26,7 @@ from src.parsers import (
 )
 from src.config import FIELDS_CLASS 
 from src.commands import (
-    ISOANNOT_PROG, GTF_to_genePred
+    ISOANNOT_PROG, GTF_to_genePred, get_genepred_name
 )
 from src.qc_computations import (
     add_fsm_gene_stats, add_gene_expression, apply_full_length_counts, assign_expression,
@@ -51,6 +51,10 @@ def run(args, genome_dict=None, reference=None):
 
     start3 = timeit.default_timer()
 
+    # The corrected GTF is only made when it is kept or the TSS ratio reads it
+    write_gtf = (needs_corrected_gtf(args) or args.short_reads is not None
+                 or args.SR_bam is not None)
+
     qc_logger.info("Parsing provided files")
     # With chunks, the genome and the parsed reference can come from the
     # parent process, which read them once for all the chunks
@@ -65,7 +69,8 @@ def run(args, genome_dict=None, reference=None):
                         minimap2_index=args.minimap2_index,
                         write_fasta=needs_corrected_fasta(args),
                         alignment_outputs=args.alignment_outputs,
-                        alignment_summary=getattr(args, 'alignment_summary', False))
+                        alignment_summary=getattr(args, 'alignment_summary', False),
+                        write_gtf=write_gtf)
     
     cdsDict = predictORF(args.dir, args.include_ORF, args.orf_input, 
                          corrFASTA, corrORF,args.psauron_threshold, args.cpus)
@@ -77,7 +82,8 @@ def run(args, genome_dict=None, reference=None):
 
     ## parse query isoforms: the classification reads them one chromosome at a time
     qc_logger.info("**** Parsing Isoforms.")
-    corrgenPred = GTF_to_genePred(corrGTF)
+    # Without the GTF, sequence_correction wrote the genePred of the alignments
+    corrgenPred = GTF_to_genePred(corrGTF) if os.path.exists(corrGTF) else get_genepred_name(corrGTF)
 
     ## Run indel computation if the alignment exists: the SAM of this run, or the sorted BAM
     ## that a previous run left when its corrected FASTA is reused
@@ -105,7 +111,7 @@ def run(args, genome_dict=None, reference=None):
                                            args.cpus, args.bam_index_dir)
     # Nothing else reads the corrected GTF when it is not kept (SQANTI-reads): remove it now,
     # as it is as large as the SAM on millions of reads, instead of after the classification
-    if not needs_corrected_gtf(args):
+    if not needs_corrected_gtf(args) and os.path.exists(corrGTF):
         os.remove(corrGTF)
     cage_peak_obj = read_CAGE_peaks(args.CAGE_peak)
     polya_peak_obj = read_polyA_peaks(args.polyA_peak)

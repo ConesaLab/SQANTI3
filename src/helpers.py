@@ -14,11 +14,11 @@ from Bio.SeqIO.QualityIO import FastqGeneralIterator #type: ignore
 import pysam #type: ignore
 
 from src.utilities.cupcake.sequence.err_correct_w_genome import err_correct
-from src.utilities.cupcake.sequence.sam_to_gff3 import convert_sam_to_gff3
+from src.utilities.cupcake.sequence.sam_to_gff3 import convert_sam_to_gff3, convert_sam_to_genepred
 
 from src.config import seqid_rex1, seqid_rex2, seqid_fusion
 from src.commands import (get_aligner_command, GFFREAD_PROG, SAMTOOLS_PROG, run_command, run_td2,
-                          KILLED_EXIT_CODE, killed_by_sigkill)
+                          KILLED_EXIT_CODE, killed_by_sigkill, get_genepred_name)
 from src.parsers import parse_TD2, parse_corrORF
 from src.module_logging import qc_logger
 
@@ -663,7 +663,8 @@ def sequence_correction(
     minimap2_index: Optional[str] = None,
     write_fasta: bool = True,
     alignment_outputs: bool = True,
-    alignment_summary: bool = False
+    alignment_summary: bool = False,
+    write_gtf: bool = True
     ) -> None:
     """
     Use the reference genome to correct the sequences (unless a pre-corrected GTF is given)
@@ -678,6 +679,8 @@ def sequence_correction(
     the alignments give no corrected FASTA unless write_fasta asks for it
     alignment_summary: also write the alignment summary of the reads (summarize_alignments), for
     the report of SQANTI-reads
+    write_gtf: False when nothing reads the corrected GTF of the alignments (SQANTI-reads): their
+    genePred (get_genepred_name) is written directly instead, the same as from the GTF
     """
     qc_logger.info("**** Correcting sequences")
     corrGTF, corrSAM, corrFASTA, _ , _ = get_corr_filenames(outdir, output)
@@ -721,10 +724,15 @@ def sequence_correction(
             if write_fasta or alignment_outputs:
                 err_correct(genome, corrSAM, corrFASTA, genome_dict=genome_dict, strand_source=strand_source)
                 qc_logger.debug(f"The corrected fasta file has been written to: {corrFASTA}")
-            # convert SAM to GFF --> GTF
-            n_skipped = convert_sam_to_gtf(corrSAM, corrGTF, os.path.basename(genome).split('.')[0],
-                                           n_cpu, strand_source, f"{outdir}/logs/normalize_gtf.log")
-            qc_logger.info(f"Skipped {n_skipped} unmapped SAM records when converting the alignments to GTF.")
+            # convert SAM to GFF --> GTF, or straight to the genePred that the GTF would give
+            if write_gtf:
+                n_skipped = convert_sam_to_gtf(corrSAM, corrGTF, os.path.basename(genome).split('.')[0],
+                                               n_cpu, strand_source, f"{outdir}/logs/normalize_gtf.log")
+                qc_logger.info(f"Skipped {n_skipped} unmapped SAM records when converting the alignments to GTF.")
+            else:
+                n_skipped = convert_sam_to_genepred(corrSAM, get_genepred_name(corrGTF), n_cpu,
+                                                    strand_source)
+                qc_logger.info(f"Skipped {n_skipped} unmapped SAM records when converting the alignments to genePred.")
         else:
             qc_logger.info("Skipping aligning of sequences because GTF file was provided.")
             filter_gtf(isoforms, f'{corrGTF}.tmp', badstrandGTF, genome_dict)

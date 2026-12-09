@@ -212,6 +212,17 @@ def run_td2(corrFASTA, orf_input, psauron_thr, threads):
     # get the name of the output file
     return orf_output
 
+def get_genepred_name(corrGTF: str) -> str:
+    """
+    The genePred of the corrected isoforms, next to their GTF.
+
+    :param corrGTF: corrected GTF
+    :return: path of the genePred
+    """
+    result = os.path.splitext(corrGTF)[0] + ".genePred"
+
+    return result
+
 def GTF_to_genePred(corrGTF):
     """
     Converts a GTF file to a genePred file.
@@ -222,7 +233,7 @@ def GTF_to_genePred(corrGTF):
     GTF (written by gffread -T) is a transcript line followed by its exons, so the pieces give
     the same genePred as the whole file.
     """
-    queryFile = os.path.splitext(corrGTF)[0] +".genePred"
+    queryFile = get_genepred_name(corrGTF)
     logFile = f"{os.path.dirname(corrGTF)}/logs/GTF_to_genePred.log"
     if os.path.exists(queryFile):
         qc_logger.info(f"{queryFile} already exists. Using it.")

@@ -20,12 +20,14 @@ ex: from GMAP
 
 #!/usr/bin/env python
 import hashlib
+import mmap
 import os
 import re
 import shutil
 import sys
 from array import array
 from collections import Counter
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from urllib.parse import quote
 
@@ -52,6 +54,9 @@ _NON_PRIMARY = 256 | 2048
 # Inputs smaller than this are converted in a single block: starting worker
 # processes would cost more than it saves.
 _MIN_PARALLEL_BYTES = 16 * 1024 * 1024
+# Lines of the genePred whose order positions are converted to Python ints
+# at a time when they are written in sorted order.
+_GENEPRED_BATCH = 100_000
 
 def convert_sam_rec_to_gff3_rec(r, source, qid_index_dict=None):
     """
@@ -175,6 +180,29 @@ def _cigar_exons(cigar: str, start: int) -> list[tuple[int, int]]:
     return exons
 
 
+def _record_strand(fields: list[str], strand_source: str) -> str:
+    """Get the transcript strand of a SAM record.
+
+    Args:
+        fields: Tab-separated fields of the SAM record.
+        strand_source: "tag" or "flag", see transcript_strand.
+
+    Returns:
+        Strand of the transcript.
+    """
+    ts_tag = None
+    xs_tag = None
+    for tag in fields[11:]:
+        if tag.startswith("ts:A:"):
+            ts_tag = tag[5:]
+        elif tag.startswith("XS:A:"):
+            xs_tag = tag[5:]
+    flag_strand = "-" if int(fields[1]) & 16 else "+"
+    result = transcript_strand(flag_strand, ts_tag, xs_tag, strand_source)
+
+    return result
+
+
 def _gff3_lines(fields: list[str], source: str, strand_source: str) -> tuple[str, str]:
     """Write the GFF3 lines of one mapped primary alignment.
 
@@ -192,15 +220,7 @@ def _gff3_lines(fields: list[str], source: str, strand_source: str) -> tuple[str
     """
     chrom = fields[2]
     exons = _cigar_exons(fields[5], int(fields[3]) - 1)
-    ts_tag = None
-    xs_tag = None
-    for tag in fields[11:]:
-        if tag.startswith("ts:A:"):
-            ts_tag = tag[5:]
-        elif tag.startswith("XS:A:"):
-            xs_tag = tag[5:]
-    flag_strand = "-" if int(fields[1]) & 16 else "+"
-    strand = transcript_strand(flag_strand, ts_tag, xs_tag, strand_source)
+    strand = _record_strand(fields, strand_source)
     tid = _format_id(fields[0])
     lines = []
     t_len = sum(end - start for start, end in exons)
@@ -214,6 +234,37 @@ def _gff3_lines(fields: list[str], source: str, strand_source: str) -> tuple[str
     result = (tid, "".join(lines))
 
     return result
+
+
+def _block_primary_records(sam_filename: str, block_start: int,
+                           block_end: int) -> Iterator[list[str]]:
+    """Read the primary SAM records whose line starts in a byte range.
+
+    Args:
+        sam_filename: Input SAM file.
+        block_start: First byte of the range.
+        block_end: Byte after the range.
+
+    Yields:
+        Tab-separated fields of each primary record, unmapped ones (chrom
+        "*") included, in file order.
+    """
+    with open(sam_filename, "rb") as sam:
+        # Start at the first line that begins at or after block_start; the
+        # line that crosses it belongs to the previous block.
+        if block_start > 0:
+            sam.seek(block_start - 1)
+            sam.readline()
+        position = sam.tell()
+        raw = sam.readline() if position < block_end else b""
+        while raw:
+            position += len(raw)
+            line = raw.decode().strip()
+            if line and not line.startswith("@"):
+                fields = line.split("\t")
+                if not int(fields[1]) & _NON_PRIMARY:
+                    yield fields
+            raw = sam.readline() if position < block_end else b""
 
 
 def _convert_block(sam_filename: str, block_start: int, block_end: int,
@@ -235,27 +286,14 @@ def _convert_block(sam_filename: str, block_start: int, block_end: int,
     """
     n_unmapped = 0
     hashes = array("Q")
-    with open(sam_filename, "rb") as sam, open(part_filename, "w") as out:
-        # Start at the first line that begins at or after block_start; the
-        # line that crosses it belongs to the previous block.
-        if block_start > 0:
-            sam.seek(block_start - 1)
-            sam.readline()
-        position = sam.tell()
-        raw = sam.readline() if position < block_end else b""
-        while raw:
-            position += len(raw)
-            line = raw.decode().strip()
-            if line and not line.startswith("@"):
-                fields = line.split("\t")
-                is_primary = not int(fields[1]) & _NON_PRIMARY
-                if is_primary and fields[2] == "*":
-                    n_unmapped += 1
-                elif is_primary:
-                    tid, text = _gff3_lines(fields, source, strand_source)
-                    out.write(text)
-                    hashes.append(_id_hash(tid))
-            raw = sam.readline() if position < block_end else b""
+    with open(part_filename, "w") as out:
+        for fields in _block_primary_records(sam_filename, block_start, block_end):
+            if fields[2] == "*":
+                n_unmapped += 1
+            else:
+                tid, text = _gff3_lines(fields, source, strand_source)
+                out.write(text)
+                hashes.append(_id_hash(tid))
     result = (n_unmapped, hashes.tobytes())
 
     return result
@@ -340,6 +378,212 @@ def convert_sam_to_gff3(sam_filename, output_gff3, source, cpus=1, strand_source
         gff3.close()
 
     return sum(n_unmapped for n_unmapped, _ in results)
+
+
+def _genepred_exons(exons: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Give the exons of an alignment as gffread -T leaves them.
+
+    gffread swaps the coordinates of a GFF3 exon whose end is before its
+    start (a zero-length exon, written as start + 1 > end) and merges the
+    exons that touch or overlap. gtfToGenePred keeps the exons as they are.
+
+    Args:
+        exons: 0-based, half-open exons from _cigar_exons.
+
+    Returns:
+        0-based, half-open exons, sorted and merged.
+
+    Raises:
+        IndexError: If there is no exon (as the GFF3 conversion).
+    """
+    fixed = sorted((start - 1, start + 1) if end == start else (start, end)
+                   for start, end in exons)
+    result = [fixed[0]]
+    for start, end in fixed[1:]:
+        if start <= result[-1][1]:
+            result[-1] = (result[-1][0], max(result[-1][1], end))
+        else:
+            result.append((start, end))
+
+    return result
+
+
+def _genepred_record(fields: list[str],
+                     strand_source: str) -> tuple[str, str, int, int, bytes]:
+    """Write the genePred line of one mapped primary alignment, without
+    its name.
+
+    The line is the one that gtfToGenePred -genePredExt writes from the
+    GTF that gffread -T makes of the GFF3 of _gff3_lines: no CDS (cdsStart
+    and cdsEnd at txEnd), no name2 and no exon frames.
+
+    Args:
+        fields: Tab-separated fields of the SAM record.
+        strand_source: "tag" or "flag", see transcript_strand.
+
+    Returns:
+        The transcript ID as written in the GFF3, the chromosome, txStart,
+        txEnd, and the line from the chromosome column on.
+    """
+    chrom = fields[2]
+    exons = _genepred_exons(_cigar_exons(fields[5], int(fields[3]) - 1))
+    strand = _record_strand(fields, strand_source)
+    tx_start = exons[0][0]
+    tx_end = exons[-1][1]
+    n_exons = len(exons)
+    starts = "".join(f"{start}," for start, _ in exons)
+    ends = "".join(f"{end}," for _, end in exons)
+    text = (f"{chrom}\t{strand}\t{tx_start}\t{tx_end}\t{tx_end}\t{tx_end}\t"
+            f"{n_exons}\t{starts}\t{ends}\t0\t\tnone\tnone\t{'-1,' * n_exons}\n")
+    result = (_format_id(fields[0]), chrom, tx_start, tx_end, text.encode())
+
+    return result
+
+
+def _genepred_block(sam_filename: str, block_start: int, block_end: int,
+                    part_filename: str, strand_source: str
+                    ) -> tuple[int, bytes, list[str], bytes, bytes, bytes, bytes]:
+    """Write the genePred lines of the SAM records whose line starts in a
+    byte range, without their names.
+
+    Args:
+        sam_filename: Input SAM file.
+        block_start: First byte of the range.
+        block_end: Byte after the range.
+        part_filename: File written with the lines, in SAM order.
+        strand_source: "tag" or "flag", see transcript_strand.
+
+    Returns:
+        Number of unmapped records skipped; the transcript IDs joined by
+        newlines (bytes); the chromosomes in order of first appearance;
+        and, per line, the index of its chromosome in that list, txStart,
+        txEnd and the length of the line, as the bytes of arrays "I", "q",
+        "q" and "Q".
+    """
+    n_unmapped = 0
+    ids = []
+    chroms = {}
+    chrom_index = array("I")
+    starts = array("q")
+    ends = array("q")
+    lengths = array("Q")
+    with open(part_filename, "wb") as out:
+        for fields in _block_primary_records(sam_filename, block_start, block_end):
+            if fields[2] == "*":
+                n_unmapped += 1
+            else:
+                tid, chrom, start, end, text = _genepred_record(fields, strand_source)
+                out.write(text)
+                ids.append(tid)
+                chrom_index.append(chroms.setdefault(chrom, len(chroms)))
+                starts.append(start)
+                ends.append(end)
+                lengths.append(len(text))
+    result = (n_unmapped, "\n".join(ids).encode(), list(chroms),
+              chrom_index.tobytes(), starts.tobytes(), ends.tobytes(),
+              lengths.tobytes())
+
+    return result
+
+
+def _rename_duplicates(ids: np.ndarray) -> np.ndarray:
+    """Rename repeated transcript IDs as convert_sam_to_gff3 does.
+
+    The second and later transcripts with the same ID, in input order, get
+    the suffix _dup2, _dup3...
+
+    Args:
+        ids: Transcript IDs in input order (bytes array).
+
+    Returns:
+        The IDs, renamed (the same array when no ID is repeated).
+    """
+    unique_ids, counts = np.unique(ids, return_counts=True)
+    repeated = unique_ids[counts > 1]
+    result = ids
+    if len(repeated):
+        renamed = ids.tolist()
+        seen = Counter()
+        for k in np.flatnonzero(np.isin(ids, repeated)).tolist():
+            seen[renamed[k]] += 1
+            if seen[renamed[k]] > 1:
+                renamed[k] = renamed[k] + f"_dup{seen[renamed[k]]}".encode()
+        result = np.array(renamed, dtype="S")
+
+    return result
+
+
+def convert_sam_to_genepred(sam_filename: str, output_genepred: str, cpus: int = 1,
+                            strand_source: str = "tag") -> int:
+    """Convert the primary alignments of a SAM file into the genePred that
+    convert_sam_to_gff3, gffread -T and gtfToGenePred -genePredExt make of
+    it, without the GFF3 and the GTF.
+
+    The SAM is converted in byte ranges in parallel, as convert_sam_to_gff3
+    does. The records are then written in the order of the GTF of gffread:
+    chromosomes in order of first appearance, then by start, end and
+    transcript ID (compared byte by byte, as strcmp).
+
+    Args:
+        sam_filename: Input SAM file.
+        output_genepred: genePred file to write.
+        cpus: Processes that convert blocks of the SAM in parallel.
+        strand_source: "tag" or "flag", see transcript_strand.
+
+    Returns:
+        Number of unmapped records skipped.
+    """
+    size = os.path.getsize(sam_filename)
+    n_blocks = max(1, cpus) if size >= _MIN_PARALLEL_BYTES else 1
+    bounds = [size * i // n_blocks for i in range(n_blocks + 1)]
+    parts = [f"{output_genepred}.part{i}" for i in range(n_blocks)]
+    jobs = [(sam_filename, bounds[i], bounds[i + 1], parts[i], strand_source)
+            for i in range(n_blocks)]
+    if n_blocks == 1:
+        results = [_genepred_block(*jobs[0])]
+    else:
+        with ProcessPoolExecutor(max_workers=n_blocks) as pool:
+            results = list(pool.map(_genepred_block, *zip(*jobs)))
+
+    # One entry per line, blocks in input order
+    rank = {}
+    ranks = []
+    ids = []
+    for _, block_ids, chroms, chrom_index, _, _, _ in results:
+        block_ranks = np.array([rank.setdefault(chrom, len(rank)) for chrom in chroms],
+                               dtype=np.int64)
+        ranks.append(block_ranks[np.frombuffer(chrom_index, dtype=np.uint32)])
+        ids.extend(block_ids.split(b"\n") if block_ids else [])
+    ids = _rename_duplicates(np.array(ids, dtype="S"))
+    starts = np.concatenate([np.frombuffer(r[4], dtype=np.int64) for r in results])
+    ends = np.concatenate([np.frombuffer(r[5], dtype=np.int64) for r in results])
+    lengths = [np.frombuffer(r[6], dtype=np.uint64) for r in results]
+    part_of = np.repeat(np.arange(n_blocks), [len(x) for x in lengths])
+    offsets = np.concatenate([np.cumsum(x) - x for x in lengths])
+    lengths = np.concatenate(lengths)
+    order = np.lexsort((ids, ends, starts, np.concatenate(ranks)))
+
+    # The lines are copied from the blocks (mapped in memory, not read
+    # whole) in the sorted order, a batch of indices at a time
+    maps = []
+    for part in parts:
+        with open(part, "rb") as handle:
+            maps.append(mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+                        if os.path.getsize(part) else b"")
+    with open(f"{output_genepred}.tmp", "wb") as out:
+        for i in range(0, len(order), _GENEPRED_BATCH):
+            batch = order[i:i + _GENEPRED_BATCH]
+            for name, part, offset, length in zip(ids[batch].tolist(), part_of[batch].tolist(),
+                                                  offsets[batch].tolist(),
+                                                  lengths[batch].tolist()):
+                out.write(name + b"\t" + maps[part][offset:offset + length])
+    for part_map, part in zip(maps, parts):
+        if part_map:
+            part_map.close()
+        os.remove(part)
+    os.rename(f"{output_genepred}.tmp", output_genepred)
+
+    return sum(r[0] for r in results)
 
 def main():
     from argparse import ArgumentParser

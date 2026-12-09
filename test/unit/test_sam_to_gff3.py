@@ -29,7 +29,7 @@ from src.utilities.cupcake.io.BioReaders import (
     GMAPSAMRecord,
     transcript_strand,
 )
-from src import helpers
+from src import commands, helpers
 from src.utilities.cupcake.sequence import sam_to_gff3
 from src.utilities.cupcake.sequence.err_correct_w_genome import err_correct
 
@@ -52,6 +52,23 @@ SAM_RECORDS = [
     "g2\t16\tchr22\t35000001\t60\t60M40N60M\t*\t0\t0\t*\t*\tXS:A:?",
 ]
 SAM_HEADER = "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr22\tLN:50818468\n"
+# Records whose order or exons gffread changes: a chromosome seen before
+# chr22, equal starts (sorted by end, then by ID as strcmp, with escaped IDs
+# compared as written), zero-length exons (gffread swaps their coordinates)
+# and exons that touch (merged).
+GENEPRED_RECORDS = [
+    "m1\t0\tchrM\t101\t60\t50M\t*\t0\t0\t*\t*",
+    "tie_b\t0\tchr22\t50000001\t60\t100M\t*\t0\t0\t*\t*",
+    "tie_a\t16\tchr22\t50000001\t60\t100M\t*\t0\t0\t*\t*",
+    "tie_c\t0\tchr22\t50000001\t60\t90M\t*\t0\t0\t*\t*",
+    "Tie\t0\tchr22\t50000001\t60\t100M\t*\t0\t0\t*\t*",
+    "q[\t0\tchr22\t50000001\t60\t100M\t*\t0\t0\t*\t*",
+    "q-\t0\tchr22\t50000001\t60\t100M\t*\t0\t0\t*\t*",
+    "z0\t0\tchr22\t60000001\t60\t5S10N20M\t*\t0\t0\t*\t*",
+    "zm\t0\tchr22\t60001001\t60\t10M5N5N10M\t*\t0\t0\t*\t*",
+    "a0\t0\tchr22\t60002001\t60\t10M0N10M1N10M\t*\t0\t0\t*\t*",
+    "c1\t0\tchr1\t1001\t60\t30M\t*\t0\t0\t*\t*",
+]
 
 
 def _write_sam(path, records):
@@ -181,6 +198,33 @@ class TestConvertSamToGff3:
         out = tmp_path / "out.gff3"
         assert sam_to_gff3.convert_sam_to_gff3(str(sam), str(out), source="test") == 0
         assert out.read_text() == "##gff-version 3\n"
+
+
+class TestConvertSamToGenePred:
+    """The genePred written from the SAM is the one gffread and
+    gtfToGenePred make of the GTF."""
+
+    @pytest.mark.skipif(shutil.which("gffread") is None, reason="needs gffread")
+    def test_same_as_from_gffread(self, tmp_path, monkeypatch):
+        # Repeated names give _dup2 to _dup12, which strcmp sorts as text
+        sam = _write_sam(tmp_path / "in.sam", GENEPRED_RECORDS + SAM_RECORDS * 12)
+        gtf = tmp_path / "in.gtf"
+        helpers.convert_sam_to_gtf(sam, str(gtf), "test", 1, "tag",
+                                   str(tmp_path / "logs/gffread.log"))
+        expected = commands.GTF_to_genePred(str(gtf))
+        monkeypatch.setattr(sam_to_gff3, "_MIN_PARALLEL_BYTES", 0)
+        for cpus in (1, 3):
+            out = tmp_path / f"direct_{cpus}.genePred"
+            assert sam_to_gff3.convert_sam_to_genepred(sam, str(out), cpus, "tag") == 12
+            assert out.read_bytes() == open(expected, "rb").read()
+        assert not [f for f in os.listdir(tmp_path) if ".part" in f or f.endswith(".tmp")]
+
+    def test_empty_input(self, tmp_path):
+        sam = tmp_path / "empty.sam"
+        sam.write_text(SAM_HEADER)
+        out = tmp_path / "out.genePred"
+        assert sam_to_gff3.convert_sam_to_genepred(str(sam), str(out)) == 0
+        assert out.read_bytes() == b""
 
 
 class TestErrCorrectStrand:
