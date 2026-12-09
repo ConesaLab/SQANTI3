@@ -22,7 +22,7 @@ sys.path.insert(0, main_path)
 import sqanti3_reads
 
 # Suffixes of the QC outputs that a sample needs in --sqanti_dirs
-QC_SUFFIXES = ("_classification.txt", "_junctions.txt", "_corrected.gtf")
+QC_SUFFIXES = ("_classification.txt", "_junctions.txt")
 
 
 def _touch(directory, *names) -> None:
@@ -137,8 +137,7 @@ class TestCheckSqantiDirs:
         errors = [r.getMessage() for r in caplog.records
                   if r.levelname == "ERROR"]
         assert len(errors) == 1
-        assert "S2 (folder acc2): S2_junctions.txt, S2_corrected.gtf" \
-            in errors[0]
+        assert "S2 (folder acc2): S2_junctions.txt" in errors[0]
         assert "S3 (folder acc3): S3_classification.txt" in errors[0]
         assert "S1 (folder acc1)" not in errors[0]
 

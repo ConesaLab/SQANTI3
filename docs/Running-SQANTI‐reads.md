@@ -46,8 +46,7 @@ We recommend using _fast_ mode, this ensures you can easily parallelize your wor
 <sqanti_dirs>/                            # the folder you pass to --sqanti_dirs
 └── ENCFF003QZT/                          # = file_acc  (one sub-dir per sample)
     ├── wtc11_PBcDNA_classification.txt   # = {sampleID}_classification.txt
-    ├── wtc11_PBcDNA_junctions.txt        # = {sampleID}_junctions.txt
-    └── wtc11_PBcDNA_corrected.gtf        # = {sampleID}_corrected.gtf
+    └── wtc11_PBcDNA_junctions.txt        # = {sampleID}_junctions.txt
 ```
 
 You control these two names in the SQANTI3-QC run: `-d ./ENCFF003QZT` sets the sub-directory (= `file_acc`) and `-o wtc11_PBcDNA` sets the file prefix (= `sampleID`). Making these match your design file is the most common thing to get wrong — if a run reports missing classification/junction files, check that the sub-directory name and file prefix line up with the `file_acc` and `sampleID` columns.
@@ -97,10 +96,10 @@ As in _fast_ mode, you can add extra design columns (e.g. `platform`, `age`) and
 
 A run of the _simple_ mode makes the SQANTI3-QC of all the samples in a single job, which needs enough memory for the samples that run at the same time and starts again from scratch if one of them fails. With many or large samples, the work can be split in two steps instead:
 
-1. **Per-sample QC** (`--qc_only`): one run per sample (or per group of samples), each one a separate job of your cluster or workflow manager. It runs the SQANTI3-QC of the samples of its design file, as the _simple_ mode does, and leaves in `<output>/<file_acc>/` only what the second step reads: `{sampleID}_classification.txt`, `{sampleID}_junctions.txt`, `{sampleID}_corrected.gtf`, `{sampleID}_alignment_summary.txt` and the `logs` folder (everything, with `--keep_intermediates`). It does not compute the UJC hashes, tables or plots, so their options are ignored. It needs `--refFasta`, and it cannot be combined with `--sqanti_dirs`.
+1. **Per-sample QC** (`--qc_only`): one run per sample (or per group of samples), each one a separate job of your cluster or workflow manager. It runs the SQANTI3-QC of the samples of its design file, as the _simple_ mode does, and leaves in `<output>/<file_acc>/` only what the second step reads: `{sampleID}_classification.txt`, `{sampleID}_junctions.txt`, `{sampleID}_alignment_summary.txt` and the `logs` folder (everything, with `--keep_intermediates`). It does not compute the UJC hashes, tables or plots, so their options are ignored. It needs `--refFasta`, and it cannot be combined with `--sqanti_dirs`.
 2. **Gathering** (`--sqanti_dirs`): one run over all the samples, which is the _fast_ mode with the folders written by the first step. It groups the novel genes of all the samples (a novel gene gets the same name in every sample), computes the UJC hashes and makes the tables, plots and report. It does not need `--refFasta` and does not change the files in `--sqanti_dirs`.
 
-Before anything is processed, the gathering run checks that every sample of the design has its classification, junctions and corrected GTF in `--sqanti_dirs` (with `--skip_hash`, its reads classification and junctions), and reports all the samples with missing files in a single error. A sample whose files are missing has its QC run in the gathering run instead, as in _simple_ mode, when its reads are in `--raw_data_dir` and `--refFasta` is given; a line in the log says so.
+Before anything is processed, the gathering run checks that every sample of the design has its classification and junctions in `--sqanti_dirs` (with `--skip_hash`, its reads classification and junctions), and reports all the samples with missing files in a single error. A sample whose files are missing has its QC run in the gathering run instead, as in _simple_ mode, when its reads are in `--raw_data_dir` and `--refFasta` is given; a line in the log says so.
 
 The output is the same as that of a single _simple_ run of all the samples. The order of the rows of the classification and junction files depends on the number of chunks of the QC of each sample (`-n`), so it can differ from a single run that splits the samples in a different number of chunks; the rows themselves are the same.
 
@@ -176,15 +175,15 @@ Input/Output options:
                         Directory containing existing SQANTI3 output folders
                         (e.g. those of --qc_only runs). Use this to skip
                         re-running QC and proceed directly to aggregation.
-                        Every sample must have its classification, junctions
-                        and corrected GTF there (only the reads
-                        classification and junctions with --skip_hash),
+                        Every sample must have its classification and
+                        junctions there (the reads classification and
+                        junctions with --skip_hash),
                         unless its reads are in --raw_data_dir and --refFasta
                         is given, in which case its QC is run.
   --qc_only             Run only the SQANTI3-QC of each sample of the design
-                        and keep its classification, junctions and corrected
-                        GTF in the output directory, without UJC hashing,
-                        tables or plots (their options are ignored). Gather
+                        and keep its classification and junctions in the
+                        output directory, without UJC hashing, tables or
+                        plots (their options are ignored). Gather
                         the samples afterwards with --sqanti_dirs pointing at
                         that directory, so that each sample can be a separate
                         job. Requires --refFasta; not allowed with

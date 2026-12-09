@@ -8,7 +8,7 @@ monoexon UJC per novel gene to the reads classification of every sample.
 It also checks that the QC files of each sample are removed once they are
 no longer read, unless --keep_intermediates is given.
 
-Version: 1.1
+Version: 1.2
 Author: Adrian Berenguer-Agustí (I2SysBio-CSIC)
 Date: 2026-12-09
 """
@@ -30,6 +30,10 @@ from sqanti3_reads import (make_UJC_hash, novel_gene_loci,
 CLASS_COLUMNS = ["isoform", "chrom", "start", "end", "strand", "length",
                  "exons", "structural_category", "subcategory", "FSM_class",
                  "associated_gene", "associated_transcript"]
+# Columns of the junction table up to the intron coordinates, as SQANTI3-QC
+# writes them
+JUNCTION_COLUMNS = ["isoform", "chrom", "strand", "junction_number",
+                    "genomic_start_coord", "genomic_end_coord"]
 
 
 def _novel_reads(rows: list[tuple]) -> pd.DataFrame:
@@ -86,7 +90,7 @@ class TestNovelGeneLoci:
 
 
 def _write_sample(out_dir: str, sample: str, reads: list[dict]) -> None:
-    """Write the classification and corrected GTF of one sample.
+    """Write the classification and junction table of one sample.
 
     Args:
         out_dir: SQANTI-reads output directory.
@@ -97,7 +101,7 @@ def _write_sample(out_dir: str, sample: str, reads: list[dict]) -> None:
     sample_dir = os.path.join(out_dir, sample)
     os.makedirs(sample_dir, exist_ok=True)
     class_rows = []
-    gtf_lines = []
+    junction_rows = []
     for read in reads:
         start = read["exons"][0][0] - 1
         end = read["exons"][-1][1]
@@ -105,16 +109,17 @@ def _write_sample(out_dir: str, sample: str, reads: list[dict]) -> None:
                            read["strand"], end - start, len(read["exons"]),
                            read["category"], "x", "x", read["gene"],
                            read["transcript"]])
-        for exon_start, exon_end in read["exons"]:
-            gtf_lines.append(
-                f"{read['chrom']}\ttest\texon\t{exon_start}\t{exon_end}\t.\t"
-                f"{read['strand']}\t.\ttranscript_id \"{read['isoform']}\";\n")
+        # One row per intron, between consecutive exons, as SQANTI3-QC writes it
+        for number, (left, right) in enumerate(zip(read["exons"], read["exons"][1:])):
+            junction_rows.append([read["isoform"], read["chrom"], read["strand"],
+                                  f"junction_{number + 1}", left[1] + 1,
+                                  right[0] - 1])
     pd.DataFrame(class_rows, columns=CLASS_COLUMNS).to_csv(
         os.path.join(sample_dir, f"{sample}_classification.txt"),
         sep="\t", index=False)
-    gtf = open(os.path.join(sample_dir, f"{sample}_corrected.gtf"), "w")
-    gtf.writelines(gtf_lines)
-    gtf.close()
+    pd.DataFrame(junction_rows, columns=JUNCTION_COLUMNS).to_csv(
+        os.path.join(sample_dir, f"{sample}_junctions.txt"),
+        sep="\t", index=False, lineterminator="\r\n")
 
 
 def _novel(isoform: str, number: int, exons: list[tuple]) -> dict:
@@ -169,10 +174,11 @@ class TestMakeUjcHash:
         assert s1.loc["as1", "jxn_string"] == "chr1_-_999_1500_monoexon_antisense"
         assert not any(name.endswith("tmp_UJC.txt")
                        for name in os.listdir(os.path.join(out_dir, "S1")))
-        # Without --keep_intermediates the QC classification and corrected
-        # GTF are removed once the reads classification is written
+        # Without --keep_intermediates the QC classification is removed once
+        # the reads classification is written; the junctions stay for the
+        # tables
         assert sorted(os.listdir(os.path.join(out_dir, "S2"))) == [
-            "S2_reads_classification.txt"]
+            "S2_junctions.txt", "S2_reads_classification.txt"]
 
     def test_keep_intermediates(self, tmp_path):
         out_dir = str(tmp_path)
@@ -183,7 +189,7 @@ class TestMakeUjcHash:
         make_UJC_hash(args, design)
 
         assert sorted(os.listdir(os.path.join(out_dir, "S1"))) == [
-            "S1_classification.txt", "S1_corrected.gtf",
+            "S1_classification.txt", "S1_junctions.txt",
             "S1_reads_classification.txt"]
 
 

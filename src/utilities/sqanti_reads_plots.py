@@ -8,6 +8,7 @@ Created on Mon Apr 15 16:32:18 2024
 
 
 import sys
+import io
 import pandas as pd
 import argparse
 import os
@@ -581,8 +582,18 @@ def compute_ujc_metrics(ujc_count_DF, factor_col=None, n_depths=25):
 
     # --- UpSet membership matrix + structural category per UJC ---
     upset = (mat > 0)
-    sc = df.groupby("jxnHash")["structural_category"].agg(
-        lambda x: x.value_counts().index[0])
+    # Most frequent structural category of each UJC, as value_counts().index[0] of
+    # each group gives it (a tie goes to the category seen first), counted for all the
+    # UJCs at once instead of once per UJC
+    pairs = (df[["jxnHash", "structural_category"]].assign(_first=np.arange(len(df)))
+             .groupby(["jxnHash", "structural_category"], observed=True, sort=False)["_first"]
+             .agg(["size", "min"]).reset_index()
+             .sort_values(["jxnHash", "size", "min"], ascending=[True, False, True],
+                          kind="stable")
+             .drop_duplicates("jxnHash"))
+    sc = pd.Series(pairs["structural_category"].array,
+                   index=pd.Index(pairs["jxnHash"].array, name="jxnHash"),
+                   name="structural_category")
     upset = upset.assign(structural_category=sc.reindex(upset.index))
 
     return {"samples": samples, "sample_factor": sample_factor,
@@ -2260,21 +2271,79 @@ def _sqanti_read_dtypes(dtype_Dct):
     return read_dtypes, int_cols
 
 
-def _junction_blocks(jxn_DF):
+def _chromosome_row_runs(file):
+    """Runs of consecutive rows of each chromosome in a SQANTI3 table.
+
+    Parameters:
+    - file: tab-separated table with a header line and a 'chrom' column
+
+    Returns:
+    - Dict of chromosome -> list of (start byte, end byte, first row, number of rows), in
+      file order, with the chromosomes in order of first appearance. Rows are counted
+      as read_csv counts them: empty lines are not rows.
+    """
+    runs = {}
+    with open(file, 'rb') as handle:
+        header = handle.readline()
+        names = header.rstrip(b'\r\n').split(b'\t')
+        chrom_col = names.index(b'chrom')
+        chrom_is_last = chrom_col == len(names) - 1
+        position = len(header)
+        row = 0
+        previous = None
+        run_start = run_row = 0
+        # Only a change of chromosome is recorded: the loop does as little as possible per
+        # line, as junction tables have tens of millions of them
+        for line in handle:
+            fields = line.split(b'\t', chrom_col + 1)
+            if len(fields) > chrom_col and fields[0].strip():
+                chrom = fields[chrom_col].rstrip(b'\r\n') if chrom_is_last else fields[chrom_col]
+                if chrom != previous:
+                    if previous is not None:
+                        runs.setdefault(previous.decode(), []).append(
+                            (run_start, position, run_row, row - run_row))
+                    previous, run_start, run_row = chrom, position, row
+                row += 1
+            position += len(line)
+        if previous is not None:
+            runs.setdefault(previous.decode(), []).append((run_start, position, run_row,
+                                                           row - run_row))
+    return runs
+
+
+def _junction_blocks(jxn_file, col_Lst, dtype_Dct):
     """Yield the rows of the junction table of a sample one chromosome at a time.
 
     Every junction summary of a sample is computed per splice site (one chromosome),
-    so the long tables they build need only one chromosome at a time. The rows of
-    each chromosome keep their order and their index in the whole table; a table
-    without rows is yielded as it is."""
-    if len(jxn_DF) == 0:
-        yield jxn_DF
+    so the long tables they build need only one chromosome at a time, and only those
+    rows are read from the file: the table of a sample of millions of reads is never
+    in memory as a whole. Each block is the table load_sqanti_file reads restricted to
+    one chromosome: its rows keep their order and their index in the whole table, and
+    chromosomes come in order of first appearance. A table without rows is yielded as
+    it is."""
+    runs = _chromosome_row_runs(jxn_file)
+    if not runs:
+        yield load_sqanti_file(jxn_file, col_Lst, dtype_Dct)
     else:
-        for positions in jxn_DF.groupby('chrom', sort=False, observed=True).indices.values():
-            yield jxn_DF.iloc[positions]
+        read_dtypes, int_cols = _sqanti_read_dtypes(dtype_Dct)
+        with open(jxn_file, 'rb') as handle:
+            header = handle.readline()
+            for chrom_runs in runs.values():
+                parts = [header]
+                for start, end, _, _ in chrom_runs:
+                    handle.seek(start)
+                    parts.append(handle.read(end - start))
+                block = pd.read_csv(io.BytesIO(b''.join(parts)), sep="\t", usecols=col_Lst,
+                                    dtype=read_dtypes, low_memory=True)
+                del parts
+                for col in int_cols:
+                    block[col] = block[col].astype('Int64')
+                block.index = np.concatenate([np.arange(first, first + n_rows)
+                                              for _, _, first, n_rows in chrom_runs])
+                yield block
 
 
-def _summarize_junction_table(jxn_DF, class_DF, ref_DF, cfg, sampleID, exp_factor,
+def _summarize_junction_table(jxn_blocks, class_DF, ref_DF, cfg, sampleID, exp_factor,
                               exp_factor_val):
     """Every per-sample summary of the junction table, one chromosome at a time.
 
@@ -2289,12 +2358,15 @@ def _summarize_junction_table(jxn_DF, class_DF, ref_DF, cfg, sampleID, exp_facto
     counts, site_parts, offsets, site_offsets, fuzz = [], {}, [], [], []
     n_junctions, n_supported, n_covered = 0, 0, 0
     first_block = None
-    for block in _junction_blocks(jxn_DF):
+    # The genes of the junctions of every chromosome are looked up in one index of the reads
+    class_isoforms = pd.Index(class_DF['isoform'])
+    for block in jxn_blocks:
         n_junctions += len(block)
         counts.append(_summarize_junctions(block))
         filtered = block.dropna(subset=['diff_to_Ref_start_site', 'diff_to_Ref_end_site'])
         if len(filtered) > 0:
-            site_parts[str(block['chrom'].iloc[0])] = _jxn_site_parts(block, class_DF)
+            site_parts[str(block['chrom'].iloc[0])] = _jxn_site_parts(block, class_DF,
+                                                                      class_isoforms)
         elif first_block is None:
             first_block = block
         offsets.append(_summarize_jxn_offsets(block, sampleID, exp_factor, exp_factor_val,
@@ -2320,7 +2392,7 @@ def _summarize_junction_table(jxn_DF, class_DF, ref_DF, cfg, sampleID, exp_facto
         site_parts = [pd.concat([site_parts[c][i] for c in chrom_order], ignore_index=True)
                       if len(chrom_order) > 1 else site_parts[chrom_order[0]][i] for i in (0, 1)]
     else:
-        site_parts = _jxn_site_parts(first_block, class_DF)
+        site_parts = _jxn_site_parts(first_block, class_DF, class_isoforms)
     cv_DF = _flag_jxn_cv(site_parts, ref_DF, dropFlag=True)
     cv_DF['sampleID'] = sampleID
     cv_DF[exp_factor] = exp_factor_val
@@ -2386,8 +2458,53 @@ def merge_dfs(df1, df2, column1, column2, how='outer'):
     
     # Perform the merge
     merged_df = pd.merge(df1, df2_renamed, on=column1, how=how)
-    
+
     return merged_df
+
+
+def merge_isoform_counts(class_DF: pd.DataFrame,
+                         count_DF: pd.DataFrame) -> pd.DataFrame:
+    """Add the per-isoform junction counts to the classification table.
+
+    Gives the same table as an outer ``merge_dfs`` on ``isoform``: rows
+    sorted by isoform, a fresh RangeIndex, and counts left as NaN (int
+    columns promoted to float64) for isoforms without junctions. The
+    merge copied the whole classification at once, the largest table of
+    the stage, so here its columns are reordered one at a time and each
+    is dropped from ``class_DF`` once copied. The merge is still used
+    when the counts name isoforms absent from the classification, when
+    there are no counts, or when an isoform is repeated.
+
+    Args:
+        class_DF: Classification table with an ``isoform`` column. It
+            is emptied in place when the fast path is taken.
+        count_DF: Junction counts, one row per isoform.
+
+    Returns:
+        The classification with the count columns appended.
+    """
+    class_index = pd.Index(class_DF['isoform'])
+    count_rows = class_index.get_indexer(count_DF['isoform'])
+    if (count_DF.empty or not class_index.is_unique
+            or not count_DF['isoform'].is_unique or (count_rows < 0).any()):
+        result = merge_dfs(class_DF, count_DF, 'isoform', 'isoform')
+    else:
+        # Row of count_DF for each classification row (-1 when the
+        # isoform has no junctions), then put both in isoform order.
+        order = class_DF['isoform'].argsort(kind='stable').to_numpy()
+        count_of_class = np.full(len(class_DF), -1, dtype=np.intp)
+        count_of_class[count_rows] = np.arange(len(count_DF), dtype=np.intp)
+        count_take = count_of_class[order]
+        columns = {}
+        for col in list(class_DF.columns):
+            columns[col] = class_DF.pop(col).array.take(order)
+        for col in count_DF.columns.drop('isoform'):
+            columns[col] = pd.api.extensions.take(
+                count_DF[col].to_numpy(), count_take, allow_fill=True)
+        # A dict of arrays is copied by default; these are already new
+        result = pd.DataFrame(columns, copy=False)
+
+    return result
 
 def merge_three_dfs(df1, df2, df3, col1, col2, col3):
     """
@@ -2516,7 +2633,7 @@ def calc_jxn_cv(jxnDF, classDF, refDF, dropFlag=True):
     """
     return _flag_jxn_cv(_jxn_site_parts(jxnDF, classDF), refDF, dropFlag)
 
-def _jxn_site_parts(jxnDF, classDF):
+def _jxn_site_parts(jxnDF, classDF, class_isoforms=None):
     """
     Dispersion of the read junctions around each reference splice site (calc_jxn_cv), before
     the flags: one table for the junction starts and one for the ends
@@ -2524,6 +2641,9 @@ def _jxn_site_parts(jxnDF, classDF):
     Parameters:
     - jxnDF, dataframe of sqanti jxn file (or the rows of some chromosomes of it)
     - classDF: dataframe of sqanti classification file
+    - class_isoforms: pd.Index of classDF['isoform'], to reuse one index over the
+      chromosomes of a table; without it, or when it has repeated reads, the genes are
+      merged in as before
 
     Returns:
     - [sites of the junction starts, sites of the junction ends], as _site_dispersion gives them
@@ -2531,7 +2651,14 @@ def _jxn_site_parts(jxnDF, classDF):
     ##Drop all junctions where diff to nearest ref junction cannot be calculated
     filter_jxnDF=jxnDF.dropna(subset=['diff_to_Ref_start_site','diff_to_Ref_end_site'])
     
-    filter_jxnDF=pd.merge(filter_jxnDF, classDF[['isoform', 'associated_gene']], on='isoform', how='left')
+    if class_isoforms is not None and class_isoforms.is_unique:
+        ##Same rows, columns and values as the left merge below: each read is once in classDF
+        positions = class_isoforms.get_indexer(filter_jxnDF['isoform'])
+        filter_jxnDF = filter_jxnDF.reset_index(drop=True)
+        filter_jxnDF['associated_gene'] = classDF['associated_gene'].array.take(positions,
+                                                                                allow_fill=True)
+    else:
+        filter_jxnDF=pd.merge(filter_jxnDF, classDF[['isoform', 'associated_gene']], on='isoform', how='left')
     
     return [_site_dispersion(filter_jxnDF, 'genomic_start_coord', 'diff_to_Ref_start_site'),
             _site_dispersion(filter_jxnDF, 'genomic_end_coord', 'diff_to_Ref_end_site')]
@@ -2688,15 +2815,14 @@ def _summarize_subcategory(class_DF, categories, wanted, sampleID, exp_factor, e
 def _summarize_ujc(class_DF, sampleID, exp_factor, exp_factor_val):
     """Per-UJC (jxnHash × gene × structural category) read counts + MEI flag."""
     ujc_group_cols = ['jxnHash', 'associated_gene', 'structural_category']
-    ujc_count_DF = class_DF.groupby(ujc_group_cols).agg({
-        'isoform': 'nunique'  # Count unique isoforms for this group
-    }).reset_index()
-
+    # One grouping of the three text keys for the count of unique isoforms and the first
+    # junction counts of each group
+    present = [col for col in _JXN_CLASSES if col in class_DF.columns]
+    ujc_count_DF = class_DF.groupby(ujc_group_cols).agg(
+        isoform=('isoform', 'nunique'),
+        **{col: (col, 'first') for col in present}).reset_index()
     for col in _JXN_CLASSES:
-        if col in class_DF.columns:
-            first_vals = class_DF.groupby(ujc_group_cols)[col].first().reset_index()
-            ujc_count_DF = pd.merge(ujc_count_DF, first_vals, on=ujc_group_cols, how='left')
-        else:
+        if col not in present:
             ujc_count_DF[col] = 0
     for col in ujc_count_DF.columns:
         if ujc_count_DF[col].dtype == 'int64':
@@ -2704,8 +2830,8 @@ def _summarize_ujc(class_DF, sampleID, exp_factor, exp_factor_val):
         elif ujc_count_DF[col].dtype == 'object' or ujc_count_DF[col].dtype.name == 'string':
             ujc_count_DF[col] = ujc_count_DF[col].fillna('0')
     ujc_count_DF.rename(columns={'isoform': 'read_count'}, inplace=True)
-    ujc_count_DF['flag_MEI'] = ujc_count_DF.groupby('associated_gene')['read_count'] \
-        .transform(lambda s: (s == s.max()).astype(int))
+    gene_max = ujc_count_DF.groupby('associated_gene')['read_count'].transform('max')
+    ujc_count_DF['flag_MEI'] = (ujc_count_DF['read_count'] == gene_max).astype(int)
     ujc_count_DF['sampleID'] = sampleID
     ujc_count_DF[exp_factor] = exp_factor_val
 
@@ -3233,14 +3359,13 @@ def proc_samples(args, design_file, ref):
         ##Merge in ref DF
         class_DF = merge_dfs(class_DF, ref_DF, 'associated_gene', 'gene_id', 'left')
 
-        ##Summaries of the junction file, one chromosome at a time: it has several rows per
-        ##read, and the long tables built from them for all the reads of a sample of
-        ##millions of reads took most of the memory of this stage
+        ##Summaries of the junction file, read and summarized one chromosome at a time: it
+        ##has several rows per read, and the whole table and the long tables built from it
+        ##for a sample of millions of reads took most of the memory of this stage
         reads_logger.info("Loading junction file: "+ sampleID)
-        jxn_DF = load_sqanti_file(jxn_file, jxn_cols, jxn_dtypes)
-        jxn_summaries = _summarize_junction_table(jxn_DF, class_DF, ref_DF, args.cfg(), sampleID,
+        jxn_summaries = _summarize_junction_table(_junction_blocks(jxn_file, jxn_cols, jxn_dtypes),
+                                                  class_DF, ref_DF, args.cfg(), sampleID,
                                                   exp_factor, exp_factor_val)
-        del jxn_DF
     
         ##Get number of novel, known canonical and non-canonical junctions
         count_jxns_DF = jxn_summaries["count_jxns_DF"]
@@ -3251,7 +3376,7 @@ def proc_samples(args, design_file, ref):
         nov_can_DF[exp_factor] = exp_factor_val
 
         ##Merge classification DF and per-isoform junction counts into one
-        class_DF = merge_dfs(class_DF, count_jxns_DF, 'isoform', 'isoform')
+        class_DF = merge_isoform_counts(class_DF, count_jxns_DF)
         categories = list(class_DF['structural_category'].unique())
 
         gene_count_DF = _summarize_gene_counts(class_DF, sampleID, exp_factor, exp_factor_val)

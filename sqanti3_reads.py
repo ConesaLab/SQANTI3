@@ -22,27 +22,30 @@ import logging
 __author__  = "carolina.monzo@csic.es"
 __version__ = '1.0'  # Python 3.7
 
-# Streaming awk that emits each multi-exon transcript's unique junction chain (UJC)
-# straight from the corrected GTF, replacing the old gffread -> gtftools -> bedtools
-# pipeline (gffread scaled ~quadratically, ~11 h on a 6 GB GTF; gtftools then
-# reparsed the whole file in pure Python, ~75 min/sample). A transcript's introns
-# are just the gaps between its exons sorted by start, so the junction string
+# Streaming awk that emits each multi-exon read's unique junction chain (UJC) straight from
+# the junction table of SQANTI3-QC, which has one row per intron of every read, in the order
+# of its exons, under its 1-based coordinates (genomic_start_coord = previous exon end + 1,
+# genomic_end_coord = next exon start - 1). The chain
 #   chr<chrom>_<strand>_<i1start>_<i1end>_<i2start>_<i2end>...
-# (each intron = prev_exon_end+1 .. next_exon_start-1) is byte-identical to the old
-# output. Exons are insertion-sorted per transcript (no dependency on gffread's
-# normalisation); monoexons produce no line (jxn_string stays NaN, keyed separately).
-_UJC_AWK = r'''BEGIN{ FS="\t" }
-function emit(  i,j,ks,ke,chain){
-  if(n<2){ n=0; return }
-  for(i=2;i<=n;i++){ ks=es[i]; ke=ee[i]; j=i-1; while(j>=1 && es[j]>ks){ es[j+1]=es[j]; ee[j+1]=ee[j]; j-- } es[j+1]=ks; ee[j+1]=ke }
-  chain=""; for(i=1;i<n;i++) chain=chain"_"(ee[i]+1)"_"(es[i+1]-1); print cur"\t""chr"c"_"st chain; n=0
+# is the one that was built from the exons of the corrected GTF (same reads, byte-identical
+# lines), so the 9 GB GTF of a sample of millions of reads is no longer kept for this, and
+# the table is half the work to read. Columns are found by name in the header; the rows of
+# a read are consecutive; monoexons have no row and produce no line (jxn_string stays NaN,
+# keyed separately).
+_UJC_AWK = r'''BEGIN { FS = "\t" }
+{ sub(/\r$/, "") }
+NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+$0 == "" { next }
+{
+  tid = $col["isoform"]
+  if (tid != cur) {
+    if (cur != "") print cur "\t" chain
+    cur = tid; c = $col["chrom"]; sub(/^chr/, "", c)
+    chain = "chr" c "_" $col["strand"]
+  }
+  chain = chain "_" $col["genomic_start_coord"] "_" $col["genomic_end_coord"]
 }
-$3=="exon"{
-  p=index($0,"transcript_id \""); if(p==0) next; rest=substr($0,p+15); q=index(rest,"\""); tid=substr(rest,1,q-1);
-  if(tid!=cur){ emit(); cur=tid; c=$1; sub(/^chr/,"",c); st=$7 }
-  n++; es[n]=$4; ee[n]=$5
-}
-END{ emit() }'''
+END { if (cur != "") print cur "\t" chain }'''
 
 
 utilitiesPath = os.path.join(os.path.dirname(os.path.realpath(__file__)), "src/utilities")
@@ -56,20 +59,21 @@ FASTQ_EXTENSIONS = (".fastq", ".fastq.gz", ".fq", ".fq.gz")
 NOVEL_GENE_CATEGORIES = ("intergenic", "genic_intron")
 # Estimated peak memory, in bytes, of the SQANTI3-QC of a sample: a fixed part, a part per
 # chunk (each chunk is a process with its share of the reference) and a part per read (BAM
-# record), measured with ONT reads against GRCh38 and GENCODE v39 (1.7 and 3.5 M records:
-# 1.66 and 2.39 GB with 4 chunks)
+# record), measured with ONT reads against GRCh38 and GENCODE v39 (1.7, 3.5 and 28.8 M
+# records: 1.66, 2.39 and 15.7 GB with 4 chunks; the per-read part grows with the sample,
+# so it is set by the largest one)
 QC_MEMORY_FIXED = 400_000_000
 QC_MEMORY_PER_CHUNK = 150_000_000
-QC_MEMORY_PER_READ = 400
+QC_MEMORY_PER_READ = 520
 # Bytes of an input file per read, to estimate its reads when a BAM file has no index
 # (FASTQ files are taken as uncompressed; gzipped ones give fewer reads than they have)
 INPUT_BYTES_PER_READ = {".bam": 1_000, ".sam": 3_000, ".gtf": 500, ".gff": 500}
 INPUT_BYTES_PER_READ_DEFAULT = 2_000
 # Estimated peak memory of the UJC step and of the tables of a sample: a fixed part plus a
-# part per byte of its classification file (same runs: UJC step 0.5 and 0.9 GB, tables 2.3
-# and 3.9 GB, for classifications of 0.42 and 0.84 GB)
+# part per byte of its classification file (same runs: UJC step 0.5, 0.9 and 7.4 GB, tables
+# 2.3, 3.9 and 17.8 GB, for classifications of 0.42, 0.84 and 5.4 GB)
 TABLES_MEMORY_FIXED = 200_000_000
-UJC_MEMORY_PER_BYTE = 1
+UJC_MEMORY_PER_BYTE = 1.4
 TABLES_MEMORY_PER_BYTE = 3.5
 
 
@@ -94,8 +98,9 @@ def _run_parallel(func, items, jobs):
 def _missing_qc_outputs(args, sample_id: str, file_acc: str) -> list[str]:
     """Names of the SQANTI3-QC outputs of a sample that are not in --sqanti_dirs.
 
-    The UJC step reads the classification and the corrected GTF of the sample, and the tables
-    read its junctions; with --skip_hash, the reads classification already carries the hashes.
+    The UJC step reads the classification and the junctions of the sample, and the tables
+    read its junctions too; with --skip_hash, the reads classification already carries the
+    hashes.
 
     :param args: SQANTI-reads arguments (sqanti_dirs and SKIPHASH)
     :param sample_id: sampleID of the sample, the prefix of its files
@@ -105,7 +110,7 @@ def _missing_qc_outputs(args, sample_id: str, file_acc: str) -> list[str]:
     if getattr(args, "SKIPHASH", False):
         suffixes = ("_reads_classification.txt", "_junctions.txt")
     else:
-        suffixes = ("_classification.txt", "_junctions.txt", "_corrected.gtf")
+        suffixes = ("_classification.txt", "_junctions.txt")
     sample_dir = os.path.join(args.sqanti_dirs, str(file_acc))
     result = [f"{sample_id}{suffix}" for suffix in suffixes
               if not os.path.isfile(os.path.join(sample_dir, f"{sample_id}{suffix}"))]
@@ -299,7 +304,7 @@ def memory_capped_jobs(jobs: int, sample_memory: list[int]) -> int:
 
 def remove_qc_intermediates(sample_dir: str, keep: set[str]) -> None:
     """Remove the entries of the SQANTI3-QC folder of a sample that SQANTI-reads no longer
-    reads. The alignments, the corrected FASTA and the genePred of a sample with millions of
+    reads. The alignments, the corrected FASTA, GTF and genePred of a sample with millions of
     reads take tens of GB, and a run with many samples would otherwise keep them all.
 
     :param sample_dir: SQANTI3-QC output folder of the sample
@@ -341,12 +346,11 @@ def _run_qc_in_process(cmd, genome_dict, reference, keep_intermediates):
     except WorkerKilledError as error:
         reads_logger.error(str(error))
         sys.exit(KILLED_EXIT_CODE)
-    # After the QC, SQANTI-reads only reads the classification and the corrected GTF (UJC
-    # step), and the junctions and the alignment summary (tables and report) of the sample
+    # After the QC, SQANTI-reads only reads the classification and the junctions (UJC step,
+    # tables) and the alignment summary (report) of the sample
     if not keep_intermediates:
         remove_qc_intermediates(qc_args.dir, {f"{qc_args.output}_classification.txt",
                                               f"{qc_args.output}_junctions.txt",
-                                              f"{qc_args.output}_corrected.gtf",
                                               f"{qc_args.output}_alignment_summary.txt", "logs"})
 
 def _run_qc_samples(args, qc_cmds):
@@ -694,38 +698,33 @@ def _ujc_paths(args, row):
     return inputPathPrefix, outputPathPrefix
 
 def _build_ujc_chains(inputPathPrefix, outputPathPrefix):
-    """Write the junction chain of every multi-exon transcript of a sample to its
-    tmp_UJC.txt file, in a single streaming awk pass over the corrected GTF.
+    """Write the junction chain of every multi-exon read of a sample to its tmp_UJC.txt
+    file, in a single streaming awk pass over the junction table of the sample.
 
     :param inputPathPrefix: prefix of the SQANTI3-QC outputs of the sample
     :param outputPathPrefix: prefix of the SQANTI-reads outputs of the sample
     """
-    # Build every multi-exon transcript's junction chain directly from the
-    # corrected GTF in a single streaming awk pass (see _UJC_AWK above). This
-    # replaces the gffread -> gtftools -> bedtools pipeline whose gffread step
+    # Every multi-exon read's junction chain in a single streaming awk pass (see _UJC_AWK
+    # above). This replaces the gffread -> gtftools -> bedtools pipeline whose gffread step
     # alone took ~11 h on a 6 GB GTF and whose gtftools step took ~75 min/sample.
-    # Nothing downstream reads the (previously gffread-rewritten) corrected GTF —
-    # only the classification and junction files are loaded — so it is no longer
-    # copied or rewritten.
-    input_gtf = f"{inputPathPrefix}_corrected.gtf"
-    if not os.path.exists(input_gtf):
-        reads_logger.error(f"Input GTF not found: {input_gtf}")
+    input_junctions = f"{inputPathPrefix}_junctions.txt"
+    if not os.path.exists(input_junctions):
+        reads_logger.error(f"Input junction file not found: {input_junctions}")
         sys.exit(-1)
 
-    # Invoke awk WITHOUT a shell: the program and the GTF path are passed as argv
+    # Invoke awk WITHOUT a shell: the program and the table path are passed as argv
     # elements and stdout is redirected through a Python file handle, so a sample
     # path containing spaces/quotes/other shell metacharacters cannot break the
     # command or inject anything. LC_ALL=C (via env, not a shell prefix) keeps
-    # gawk's byte ops (index/substr) out of slow multibyte-locale paths; the awk is
-    # otherwise I/O-bound on the GTF read.
+    # gawk out of slow multibyte-locale paths; the awk is otherwise I/O-bound.
     ujc_txt = f"{outputPathPrefix}tmp_UJC.txt"
     _awk_env = {**os.environ, "LC_ALL": "C"}
     try:
         with open(ujc_txt, "w") as _ujc_out:
-            subprocess.check_call(["awk", _UJC_AWK, input_gtf],
+            subprocess.check_call(["awk", _UJC_AWK, input_junctions],
                                   stdout=_ujc_out, env=_awk_env)
     except subprocess.CalledProcessError:
-        reads_logger.error(f"ERROR building UJC chains (awk) from {input_gtf}")
+        reads_logger.error(f"ERROR building UJC chains (awk) from {input_junctions}")
         sys.exit(-1)
 
 def _read_ujc_chains(inputPathPrefix, outputPathPrefix):
@@ -757,7 +756,7 @@ def _read_ujc_chains(inputPathPrefix, outputPathPrefix):
 
 def make_UJC_hash(args, df):
 
-    # Per-sample UJC hashing (single awk pass over the corrected GTF + pandas). Each sample
+    # Per-sample UJC hashing (single awk pass over the junction table + pandas). Each sample
     # writes only into its own output dir, so samples are independent and run in
     # parallel when --jobs>1 (thread pool: the work is subprocess/I/O dominated).
     # The novel reads of all the samples are grouped into novel genes in between, so that
@@ -855,11 +854,10 @@ def make_UJC_hash(args, df):
 
         os.remove(ujc_txt)
         os.remove(temp_txt)
-        # The reads classification replaces the QC classification, and the corrected GTF was
-        # only needed for the junction chains. The QC outputs of --sqanti_dirs are the user's.
+        # The reads classification replaces the QC classification. The QC outputs of
+        # --sqanti_dirs are the user's.
         if not args.keep_intermediates and inputPathPrefix == outputPathPrefix:
             os.remove(input_classfile)
-            os.remove(f"{inputPathPrefix}_corrected.gtf")
 
     _run_parallel(_one, rows, jobs)
 

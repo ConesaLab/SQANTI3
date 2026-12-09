@@ -321,8 +321,9 @@ GENOME = os.path.join(REPO_ROOT, "test", "test_data", "genome",
                       "genome_test.fasta")
 # (sampleID, file_acc) of the rows of design.csv
 TWO_STEP_SAMPLES = (("SQ_R1", "sqR1"), ("SQ_R2", "sqR2"), ("SQ_R3", "sqR3"))
-# Files that --qc_only leaves in the folder of each sample
-QC_ONLY_FILES = ("_classification.txt", "_junctions.txt", "_corrected.gtf")
+# Files that --qc_only leaves in the folder of each sample (the UJC are
+# built from the junctions, so the corrected GTF is not kept)
+QC_ONLY_FILES = ("_classification.txt", "_junctions.txt")
 
 
 def _run_two_step(*arguments):
