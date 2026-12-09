@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 
 import pytest
 
@@ -7,7 +8,7 @@ main_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, main_path)
 
 from src import parallel
-from src.parallel import memory_use_percent, read_cgroup_memory
+from src.parallel import memory_use_percent, read_cgroup_memory, run_workers
 
 GB = 1024 ** 3
 
@@ -58,3 +59,45 @@ class TestCgroupMemory:
                     inactive_file=0, active_file=0)
         assert read_cgroup_memory() is None
         assert memory_use_percent() == 5.0
+
+
+def _record_run(log_path, label):
+    """Worker that records when it starts and ends, to see which workers overlap."""
+    start = time.time()
+    time.sleep(0.3)
+    with open(log_path, "a") as handle:
+        handle.write(f"{label}\t{start}\t{time.time()}\n")
+
+
+def _overlaps(log_path):
+    """Number of pairs of workers whose runs overlapped."""
+    runs = [line.split("\t") for line in open(log_path).read().splitlines()]
+    runs = [(float(start), float(end)) for _, start, end in runs]
+    return sum(a[0] < b[1] and b[0] < a[1]
+               for i, a in enumerate(runs) for b in runs[i + 1:])
+
+
+class TestMemoryAdmission:
+    """With estimated peaks, workers start only while those of the running ones fit."""
+
+    def test_workers_that_do_not_fit_together_run_one_at_a_time(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(parallel, "memory_budget", lambda: 10)
+        log = str(tmp_path / "runs.txt")
+        workers = [(f"w{i}", _record_run, (log, f"w{i}")) for i in range(3)]
+        run_workers(workers, 3, shared_inputs=True, worker_memory=[6, 6, 6])
+        assert _overlaps(log) == 0
+
+    def test_workers_that_fit_run_together(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(parallel, "memory_budget", lambda: 10)
+        log = str(tmp_path / "runs.txt")
+        workers = [(f"w{i}", _record_run, (log, f"w{i}")) for i in range(2)]
+        run_workers(workers, 2, shared_inputs=True, worker_memory=[6, 3])
+        assert _overlaps(log) == 1
+
+    def test_a_worker_larger_than_the_budget_still_runs(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(parallel, "memory_budget", lambda: 10)
+        log = str(tmp_path / "runs.txt")
+        run_workers([("big", _record_run, (log, "big"))], 2, shared_inputs=True,
+                    worker_memory=[50])
+        assert len(open(log).read().splitlines()) == 1
+

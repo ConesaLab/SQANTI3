@@ -143,6 +143,9 @@ def split_aligned_input(args, split_root_dir: str, genome_dict: dict | None = No
 
     return split_outs
 
+# Memory in use, as a percentage of the limit, above which no new worker starts
+MAX_MEMORY_PERCENT = 85
+
 # Root, limit, usage and file-cache names of each cgroup memory layout
 CGROUP_MEMORY_LAYOUTS = {
     'memory': ('/sys/fs/cgroup/memory', 'memory.limit_in_bytes', 'memory.usage_in_bytes',
@@ -247,36 +250,68 @@ class WorkerKilledError(RuntimeError):
     """A worker of run_workers was killed by SIGKILL, most likely for lack of memory."""
 
 
-def run_workers(workers, max_workers, shared_inputs):
+def memory_budget():
+    """
+    Bytes of memory that the workers of a run may still use: MAX_MEMORY_PERCENT of the limit
+    (that of the job's cgroup when there is one, or else the memory of the machine) minus the
+    memory in use when it is called.
+
+    :return: bytes, at least 0
+    """
+    cgroup_memory = read_cgroup_memory()
+    if cgroup_memory is None:
+        machine = psutil.virtual_memory()
+        used, limit = machine.total - machine.available, machine.total
+    else:
+        used, limit = cgroup_memory
+    result = max(0, limit * MAX_MEMORY_PERCENT // 100 - used)
+
+    return result
+
+def run_workers(workers, max_workers, shared_inputs, worker_memory=None):
     """
     Run each worker in its own process, at most max_workers at the same time,
     starting a new one only while the memory in use, against the job's limit
     when there is one, stays below 85 % (or when none is running).
+
+    The memory in use only shows what the running workers have taken so far, not what they will
+    take. With worker_memory, a worker also starts only if the estimated peaks of the running
+    workers plus its own fit in the memory that was free when the run began (memory_budget), or
+    if none is running; the first pending worker that fits starts.
 
     :param workers: list of (label, function, arguments) to run as function(*arguments)
     :param max_workers: number of workers that may run at the same time (at least 1)
     :param shared_inputs: whether the workers share inputs already read by this
                           process (forked workers); otherwise each reads its own
                           and the launches are spaced to let memory settle
+    :param worker_memory: estimated peak memory of each worker in bytes, in the order of
+                          workers, or None to start them by the memory in use only
     :raises WorkerKilledError: if any worker was killed by SIGKILL, which the kernel sends when
         the job runs out of memory (exit code -9, or 137 from a worker that passes it on)
     :raises RuntimeError: if any other worker ends with a non-zero exit code. The message gives
         the exit code of each failed worker
     """
-    pending = list(workers)
+    needs = [0] * len(workers) if worker_memory is None else list(worker_memory)
+    budget = None if worker_memory is None else memory_budget()
+    pending = [(worker, need) for worker, need in zip(workers, needs)]
     active = []
     launched = []
     while pending or active:
-        active = [(label, p) for label, p in active if p.is_alive()]
+        active = [(label, p, need) for label, p, need in active if p.is_alive()]
         mem_percent = memory_use_percent()
-        can_launch_mem = mem_percent < 85 or len(active) == 0
-        if pending and len(active) < max_workers and can_launch_mem:
-            label, target, target_args = pending.pop(0)
+        can_launch_mem = mem_percent < MAX_MEMORY_PERCENT or len(active) == 0
+        # First pending worker whose estimated peak fits next to those of the running ones
+        reserved = sum(need for _, _, need in active)
+        fits = [i for i, (_, need) in enumerate(pending)
+                if budget is None or not active or reserved + need <= budget]
+        if fits and len(active) < max_workers and can_launch_mem:
+            (label, target, target_args), need = pending.pop(fits[0])
+            estimate = "" if budget is None else f", estimated peak {need / 1e9:.1f} GB"
             qc_logger.info(f"Launching worker on {label} (Active workers: {len(active)+1}, "
-                           f"Mem usage: {mem_percent}%)")
+                           f"Mem usage: {mem_percent}%{estimate})")
             p = Process(target=target, args=target_args)
             p.start()
-            active.append((label, p))
+            active.append((label, p, need))
             launched.append((label, p))
             # Brief pause to let memory initialize before spawning another worker.
             # Only a worker that reads its own genome and reference needs it
@@ -285,7 +320,7 @@ def run_workers(workers, max_workers, shared_inputs):
         else:
             # Wait for resources to free up: until a worker ends, checking
             # again at least every second
-            wait([p.sentinel for _, p in active], timeout=1)
+            wait([p.sentinel for _, p, _ in active], timeout=1)
     failed = []
     killed = False
     for label, p in launched:
