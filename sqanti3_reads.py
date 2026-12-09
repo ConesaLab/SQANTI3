@@ -4,6 +4,7 @@ import subprocess, os, sys, fnmatch, shutil
 import numpy as np
 import pandas as pd
 import hashlib
+import pysam
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
@@ -14,8 +15,8 @@ from src.reads_argparse import reads_argparser
 from src.module_logging import reads_logger, update_logger
 from src.commands import KILLED_EXIT_CODE, minimap2_index_command, split_minimap2_args
 from src.helpers import has_reference_sequences
-from src.parallel import (WorkerKilledError, available_cpu_count, chunk_cpu_plan, read_shared_inputs,
-                          run_workers)
+from src.parallel import (WorkerKilledError, available_cpu_count, chunk_cpu_plan, memory_budget,
+                          read_shared_inputs, run_workers)
 import logging
 
 __author__  = "carolina.monzo@csic.es"
@@ -53,6 +54,23 @@ FASTQ_EXTENSIONS = (".fastq", ".fastq.gz", ".fq", ".fq.gz")
 # Structural categories that SQANTI3-QC names novelGene_N, one name per read, and that
 # SQANTI-reads groups into novel genes by exon overlap across the samples
 NOVEL_GENE_CATEGORIES = ("intergenic", "genic_intron")
+# Estimated peak memory, in bytes, of the SQANTI3-QC of a sample: a fixed part, a part per
+# chunk (each chunk is a process with its share of the reference) and a part per read (BAM
+# record), measured with ONT reads against GRCh38 and GENCODE v39 (1.7 and 3.5 M records:
+# 1.66 and 2.39 GB with 4 chunks)
+QC_MEMORY_FIXED = 400_000_000
+QC_MEMORY_PER_CHUNK = 150_000_000
+QC_MEMORY_PER_READ = 400
+# Bytes of an input file per read, to estimate its reads when a BAM file has no index
+# (FASTQ files are taken as uncompressed; gzipped ones give fewer reads than they have)
+INPUT_BYTES_PER_READ = {".bam": 1_000, ".sam": 3_000, ".gtf": 500, ".gff": 500}
+INPUT_BYTES_PER_READ_DEFAULT = 2_000
+# Estimated peak memory of the UJC step and of the tables of a sample: a fixed part plus a
+# part per byte of its classification file (same runs: UJC step 0.5 and 0.9 GB, tables 2.3
+# and 3.9 GB, for classifications of 0.42 and 0.84 GB)
+TABLES_MEMORY_FIXED = 200_000_000
+UJC_MEMORY_PER_BYTE = 1
+TABLES_MEMORY_PER_BYTE = 3.5
 
 
 def _run_parallel(func, items, jobs):
@@ -141,6 +159,75 @@ def thread_jobs(args) -> int:
 
     return result
 
+def estimate_reads(reads_file: str) -> int:
+    """Number of reads of the input file of a sample, for the memory estimates: the records
+    of a BAM file from its index, or else the size of the file over INPUT_BYTES_PER_READ.
+
+    :param reads_file: BAM, SAM, FASTQ, GTF or GFF file of the sample
+    :return: estimated number of reads (at least 1)
+    """
+    result = None
+    if reads_file.endswith(".bam"):
+        try:
+            with pysam.AlignmentFile(reads_file, check_sq=False) as alignment:
+                result = alignment.mapped + alignment.unmapped
+        except (ValueError, OSError):
+            # No index: the counts are not stored anywhere else
+            result = None
+    if result is None:
+        per_read = next((n for extension, n in INPUT_BYTES_PER_READ.items()
+                         if reads_file.endswith(extension)), INPUT_BYTES_PER_READ_DEFAULT)
+        result = os.path.getsize(reads_file) // per_read
+    result = max(1, result)
+
+    return result
+
+def qc_memory_estimate(reads_file: str, chunks: int) -> int:
+    """Estimated peak memory of the SQANTI3-QC of a sample.
+
+    :param reads_file: input file of the sample (--isoforms of its QC)
+    :param chunks: chunks the sample is split into (-n of its QC)
+    :return: bytes
+    """
+    result = (QC_MEMORY_FIXED + chunks * QC_MEMORY_PER_CHUNK
+              + estimate_reads(reads_file) * QC_MEMORY_PER_READ)
+
+    return result
+
+def tables_memory_estimate(classification_file: str, per_byte: float) -> int:
+    """Estimated peak memory of the UJC step or of the tables of a sample, from the size of its
+    classification (one row per read); 0 if the file is not there.
+
+    :param classification_file: classification of the sample
+    :param per_byte: bytes of memory per byte of the file (UJC_MEMORY_PER_BYTE or
+        TABLES_MEMORY_PER_BYTE)
+    :return: bytes
+    """
+    result = 0
+    if os.path.exists(classification_file):
+        result = int(TABLES_MEMORY_FIXED + os.path.getsize(classification_file) * per_byte)
+
+    return result
+
+def memory_capped_jobs(jobs: int, sample_memory: list[int]) -> int:
+    """Samples handled at the same time by a step whose threads each hold one sample: -j (or the
+    CPUs of the run), lowered so that that many of the largest samples fit in the free memory.
+
+    :param jobs: samples at once allowed by the CPUs
+    :param sample_memory: estimated peak memory of the step for each sample, in bytes
+    :return: samples at once, at least 1
+    """
+    result = jobs
+    largest = max(sample_memory, default=0)
+    if largest > 0:
+        fit = max(1, memory_budget() // largest)
+        if fit < jobs:
+            reads_logger.info(f"Handling {fit} sample(s) at a time instead of {jobs}: the largest "
+                              f"needs about {largest / 1e9:.1f} GB")
+        result = min(jobs, fit)
+
+    return result
+
 def remove_qc_intermediates(sample_dir: str, keep: set[str]) -> None:
     """Remove the entries of the SQANTI3-QC folder of a sample that SQANTI-reads no longer
     reads. The alignments, the corrected FASTA and the genePred of a sample with millions of
@@ -201,8 +288,12 @@ def _run_qc_samples(args, qc_cmds):
     :param qc_cmds: argv lists of the SQANTI3-QC commands, without -t and -n
     :raises RuntimeError: if the SQANTI3-QC of any sample fails
     """
+    # The CPUs are shared among the samples that fit in memory at the same time, not among
+    # samples that would wait for memory with their CPUs idle
+    reads_files = [cmd[cmd.index("--isoforms") + 1] for cmd in qc_cmds]
+    n_fit = max(1, memory_budget() // max(qc_memory_estimate(path, 1) for path in reads_files))
     max_workers, sample_cpus, sample_chunks = sample_cpu_plan(
-        args.cpus, len(qc_cmds), args.jobs, args.chunks, available_cpu_count())
+        args.cpus, min(len(qc_cmds), n_fit), args.jobs, args.chunks, available_cpu_count())
     reads_logger.info(f"Running SQANTI3-QC for {len(qc_cmds)} sample(s): up to {max_workers} at "
                       f"the same time, with {sample_cpus} CPUs and {sample_chunks} chunks each")
     for cmd in qc_cmds:
@@ -212,10 +303,13 @@ def _run_qc_samples(args, qc_cmds):
     shared = argparse.Namespace(refFasta=args.refFasta, refGTF=args.refGTF, dir=args.OUTPUT,
                                 output="sqanti_reads", genename=False, isoAnnotLite=False)
     genome_dict, reference = read_shared_inputs(shared)
+    # Samples start while their estimated peaks fit in the memory of the job, not only while the
+    # memory in use is low: the QC of a sample takes most of its memory well after it starts
+    memory = [qc_memory_estimate(path, sample_chunks) for path in reads_files]
     run_workers([(cmd[cmd.index("-o") + 1], _run_qc_in_process,
                   (cmd, genome_dict, reference, args.keep_intermediates))
                  for cmd in qc_cmds],
-                max_workers, shared_inputs=genome_dict is not None)
+                max_workers, shared_inputs=genome_dict is not None, worker_memory=memory)
 
 def _matches_file_acc(file_name: str, file_acc: str, extension: str) -> bool:
     """Tell whether a file name belongs to a file accession.
@@ -614,8 +708,11 @@ def make_UJC_hash(args, df):
     # parallel when --jobs>1 (thread pool: the work is subprocess/I/O dominated).
     # The novel reads of all the samples are grouped into novel genes in between, so that
     # a novel gene gets the same name in every sample.
-    jobs = thread_jobs(args)
     rows = [row for _, row in df.iterrows()]
+    jobs = memory_capped_jobs(thread_jobs(args),
+                              [tables_memory_estimate(f"{_ujc_paths(args, row)[0]}_classification.txt",
+                                                      UJC_MEMORY_PER_BYTE)
+                               for row in rows])
     novel_reads = {}
 
     def _collect_novel(row):
@@ -805,7 +902,9 @@ def main():
         pca_tables=args.PCATABLES,
         report=args.report,
         config=config,
-        jobs=thread_jobs(args),
+        jobs=memory_capped_jobs(thread_jobs(args),
+                                [tables_memory_estimate(path, TABLES_MEMORY_PER_BYTE)
+                                 for path in df['classification_file']]),
     )
 
 

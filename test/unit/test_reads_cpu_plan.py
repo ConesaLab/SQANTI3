@@ -2,8 +2,9 @@
 test_reads_cpu_plan.py
 
 Unit tests for the way SQANTI-reads shares its CPUs among the samples
-(sample_cpu_plan, thread_jobs, the -j/-n parser) and for run_workers,
-which runs the samples and the chunks in their own processes.
+(sample_cpu_plan, thread_jobs, the -j/-n parser), for run_workers,
+which runs the samples and the chunks in their own processes, and for the
+memory estimates of the samples.
 
 Version: 1.2
 Author: Adrian Berenguer-Agustí (I2SysBio-CSIC)
@@ -16,6 +17,7 @@ import signal
 import sys
 from types import SimpleNamespace
 
+import pysam
 import pytest
 
 main_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
@@ -140,3 +142,32 @@ def test_killed_command_exits_137(tmp_path):
     with pytest.raises(SystemExit) as error:
         run_command("kill -9 $$", logging.getLogger("test"), str(tmp_path / "logs" / "kill.log"))
     assert error.value.code == KILLED_EXIT_CODE
+
+
+class TestMemoryEstimates:
+    """Reads of an input file and samples at once by memory."""
+
+    def test_reads_of_an_indexed_bam(self, tmp_path):
+        sam = tmp_path / "s.sam"
+        sam.write_text("@SQ\tSN:chr1\tLN:1000\n"
+                       + "".join(f"r{i}\t0\tchr1\t{i + 1}\t60\t10M\t*\t0\t0\t*\t*\n"
+                                 for i in range(7)))
+        bam = str(tmp_path / "s.bam")
+        pysam.sort("-o", bam, str(sam))
+        pysam.index(bam)
+        assert sqanti3_reads.estimate_reads(bam) == 7
+
+    def test_reads_from_the_size_of_the_file(self, tmp_path):
+        fastq = tmp_path / "s.fastq"
+        fastq.write_bytes(b"x" * 10_000)
+        assert sqanti3_reads.estimate_reads(str(fastq)) == 10_000 // sqanti3_reads.INPUT_BYTES_PER_READ_DEFAULT
+
+    @pytest.mark.parametrize("budget, sizes, jobs, expected", [
+        (100, [30, 10], 8, 3),   # three of the largest sample fit
+        (100, [300], 8, 1),      # one sample never waits for memory
+        (100, [10], 4, 4),       # the CPUs are the limit
+        (100, [0, 0], 4, 4),     # no estimate
+    ])
+    def test_memory_capped_jobs(self, monkeypatch, budget, sizes, jobs, expected):
+        monkeypatch.setattr(sqanti3_reads, "memory_budget", lambda: budget)
+        assert sqanti3_reads.memory_capped_jobs(jobs, sizes) == expected
