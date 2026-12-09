@@ -5,10 +5,12 @@ Unit tests for the novel genes of SQANTI-reads: the intergenic and
 genic_intron reads of all the samples are grouped into novel genes by exon
 overlap (novel_gene_loci), and make_UJC_hash writes the gene name and one
 monoexon UJC per novel gene to the reads classification of every sample.
+It also checks that the QC files of each sample are removed once they are
+no longer read, unless --keep_intermediates is given.
 
-Version: 1.0
+Version: 1.1
 Author: Adrian Berenguer-Agustí (I2SysBio-CSIC)
-Date: 2026-12-07
+Date: 2026-12-09
 """
 import os
 import sys
@@ -20,7 +22,8 @@ import pandas as pd
 main_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, main_path)
 
-from sqanti3_reads import make_UJC_hash, novel_gene_loci
+from sqanti3_reads import (make_UJC_hash, novel_gene_loci,
+                           remove_qc_intermediates)
 
 # Columns of the classification up to associated_transcript, as SQANTI3-QC
 # writes them
@@ -144,7 +147,7 @@ class TestMakeUjcHash:
         design = pd.DataFrame({"sampleID": ["S1", "S2"],
                                "file_acc": ["S1", "S2"]})
         args = SimpleNamespace(OUTPUT=out_dir, sqanti_dirs=None, jobs=2,
-                               cpus=2)
+                               cpus=2, keep_intermediates=False)
         make_UJC_hash(args, design)
 
         s1 = pd.read_csv(os.path.join(out_dir, "S1", "S1_reads_classification.txt"),
@@ -166,3 +169,38 @@ class TestMakeUjcHash:
         assert s1.loc["as1", "jxn_string"] == "chr1_-_999_1500_monoexon_antisense"
         assert not any(name.endswith("tmp_UJC.txt")
                        for name in os.listdir(os.path.join(out_dir, "S1")))
+        # Without --keep_intermediates the QC classification and corrected
+        # GTF are removed once the reads classification is written
+        assert sorted(os.listdir(os.path.join(out_dir, "S2"))) == [
+            "S2_reads_classification.txt"]
+
+    def test_keep_intermediates(self, tmp_path):
+        out_dir = str(tmp_path)
+        _write_sample(out_dir, "S1", [_novel("m1", 1, [(1000, 1500)])])
+        design = pd.DataFrame({"sampleID": ["S1"], "file_acc": ["S1"]})
+        args = SimpleNamespace(OUTPUT=out_dir, sqanti_dirs=None, jobs=1,
+                               cpus=1, keep_intermediates=True)
+        make_UJC_hash(args, design)
+
+        assert sorted(os.listdir(os.path.join(out_dir, "S1"))) == [
+            "S1_classification.txt", "S1_corrected.gtf",
+            "S1_reads_classification.txt"]
+
+
+class TestRemoveQcIntermediates:
+    """Only the listed entries of a sample's QC folder are kept."""
+
+    def test_keeps_listed_entries(self, tmp_path):
+        for name in ["S1_classification.txt", "S1_junctions.txt",
+                     "S1_corrected.gtf", "S1_corrected.sam",
+                     "S1_corrected.fasta", "S1_corrected.genePred"]:
+            (tmp_path / name).write_text("x")
+        for folder in ["logs", "TD2"]:
+            (tmp_path / folder).mkdir()
+            (tmp_path / folder / "file.txt").write_text("x")
+        keep = {"S1_classification.txt", "S1_junctions.txt",
+                "S1_corrected.gtf", "logs"}
+        remove_qc_intermediates(str(tmp_path), keep)
+
+        assert sorted(os.listdir(tmp_path)) == sorted(keep)
+        assert os.listdir(tmp_path / "logs") == ["file.txt"]

@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 import argparse
-import subprocess, os, sys, fnmatch
+import subprocess, os, sys, fnmatch, shutil
 import numpy as np
 import pandas as pd
 import hashlib
@@ -140,13 +140,29 @@ def thread_jobs(args) -> int:
 
     return result
 
-def _run_qc_in_process(cmd, genome_dict, reference):
+def remove_qc_intermediates(sample_dir: str, keep: set[str]) -> None:
+    """Remove the entries of the SQANTI3-QC folder of a sample that SQANTI-reads no longer
+    reads. The alignments, the corrected FASTA and the genePred of a sample with millions of
+    reads take tens of GB, and a run with many samples would otherwise keep them all.
+
+    :param sample_dir: SQANTI3-QC output folder of the sample
+    :param keep: names of the files and folders of sample_dir to keep
+    """
+    for entry in os.scandir(sample_dir):
+        if entry.name not in keep:
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+            else:
+                os.remove(entry.path)
+
+def _run_qc_in_process(cmd, genome_dict, reference, keep_intermediates):
     """Run one SQANTI3-QC command inside this (forked) process, with the genome and the
     reference annotation that SQANTI-reads read once for all the samples.
 
     :param cmd: argv list of the SQANTI3-QC command (python sqanti3_qc.py ...)
     :param genome_dict: genome read by read_shared_inputs, or None to read it here
     :param reference: parsed reference annotation, or None to parse it here
+    :param keep_intermediates: keep every QC output of the sample (--keep_intermediates)
     """
     from sqanti3_qc import run_qc
     from src.qc_argparse import qc_argparse
@@ -155,7 +171,14 @@ def _run_qc_in_process(cmd, genome_dict, reference):
     for handler in reads_logger.handlers:
         if isinstance(handler, logging.FileHandler):
             handler.close()
-    run_qc(qc_argparse().parse_args(cmd[2:]), genome_dict, reference)
+    qc_args = qc_argparse().parse_args(cmd[2:])
+    run_qc(qc_args, genome_dict, reference)
+    # After the QC, SQANTI-reads only reads the classification and the corrected GTF (UJC
+    # step) and the junctions (tables and report) of the sample
+    if not keep_intermediates:
+        remove_qc_intermediates(qc_args.dir, {f"{qc_args.output}_classification.txt",
+                                              f"{qc_args.output}_junctions.txt",
+                                              f"{qc_args.output}_corrected.gtf", "logs"})
 
 def _run_qc_samples(args, qc_cmds):
     """Run the SQANTI3-QC commands of the samples, several at once within the CPU budget.
@@ -179,7 +202,8 @@ def _run_qc_samples(args, qc_cmds):
     shared = argparse.Namespace(refFasta=args.refFasta, refGTF=args.refGTF, dir=args.OUTPUT,
                                 output="sqanti_reads", genename=False, isoAnnotLite=False)
     genome_dict, reference = read_shared_inputs(shared)
-    run_workers([(cmd[cmd.index("-o") + 1], _run_qc_in_process, (cmd, genome_dict, reference))
+    run_workers([(cmd[cmd.index("-o") + 1], _run_qc_in_process,
+                  (cmd, genome_dict, reference, args.keep_intermediates))
                  for cmd in qc_cmds],
                 max_workers, shared_inputs=genome_dict is not None)
 
@@ -670,6 +694,11 @@ def make_UJC_hash(args, df):
 
         os.remove(ujc_txt)
         os.remove(temp_txt)
+        # The reads classification replaces the QC classification, and the corrected GTF was
+        # only needed for the junction chains. The QC outputs of --sqanti_dirs are the user's.
+        if not args.keep_intermediates and inputPathPrefix == outputPathPrefix:
+            os.remove(input_classfile)
+            os.remove(f"{inputPathPrefix}_corrected.gtf")
 
     _run_parallel(_one, rows, jobs)
 

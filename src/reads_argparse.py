@@ -63,6 +63,7 @@ def reads_argparser():
     pv.add_argument('--skip_plots', dest="SKIPPLOTS", action='store_true', help='Skip the plotting step')
 
     pp = parser.add_argument_group("Performance options")
+    pp.add_argument('--keep_intermediates', action='store_true', help='\t\tKeep every SQANTI3-QC output of each sample (alignments, corrected FASTA and GTF, genePred...). By default each file is removed as soon as SQANTI-reads no longer reads it, so that only the reads classification and the junctions of each sample are left. Files in --sqanti_dirs are never removed')
     pp.add_argument('-t', '--cpus', default=10, type=int, help='\t\tNumber of CPUs of the whole run, limited to those the process may use (e.g. its SLURM allocation). They are shared among the samples processed at the same time and the chunks of each sample. Default: 10')
     pp.add_argument('-n', '--chunks', default='auto', type=auto_or_positive_int, help='\t\tNumber of chunks to split the SQANTI3-QC of each sample in. auto: as many as CPUs the sample gets, so that all the CPUs are used when there are fewer samples than CPUs. Default: auto')
     pp.add_argument('-j', '--jobs', default='auto', type=auto_or_positive_int, help='\t\tMaximum number of samples processed at the same time (per-sample SQANTI3-QC and UJC hashing). auto: as many as CPUs, up to the number of samples. A new sample starts only while memory use stays below 85%%. Default: auto')
