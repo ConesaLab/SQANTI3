@@ -82,6 +82,15 @@ class ReadsPlotArgs:
 
 
 
+# Text columns of the per-read tables are stored by pyarrow: as Python objects each value takes
+# about 60 bytes plus its text, which on millions of reads (and several junctions per read) is
+# most of the memory of this stage. Values and operations are those of the 'string' dtype.
+TEXT_DTYPE = pd.StringDtype("pyarrow")
+# Lines of the reference GTF read at a time to flag its monoexonic genes
+REF_GTF_CHUNK_LINES = 500_000
+# Rows of a classification or junction table read at a time (load_sqanti_file)
+LOAD_CHUNK_ROWS = 1_000_000
+
 # --- Shared plotting constants -------------------------------------------------
 # Colors/orders for the PDF report (render_report_pdf) and the HTML report
 # (sqanti_reads_report.py), kept as module-level names so both resolve the same
@@ -2213,12 +2222,136 @@ def load_sqanti_file(file,col_Lst, dtype_Dct, tolerant=False):
         header = pd.read_csv(file, sep="\t", nrows=0).columns
         col_Lst = [c for c in col_Lst if c in header]
         dtype_Dct = {k: v for k, v in dtype_Dct.items() if k in col_Lst}
-    int_cols = [k for k, v in dtype_Dct.items() if v == 'Int64']
-    read_dtypes = {k: v for k, v in dtype_Dct.items() if v != 'Int64'}
-    df = pd.read_csv(file, sep="\t", usecols=col_Lst, dtype=read_dtypes, low_memory=True)
-    for col in int_cols:
-        df[col] = df[col].astype('Int64')
+    read_dtypes, int_cols = _sqanti_read_dtypes(dtype_Dct)
+    # Read LOAD_CHUNK_ROWS rows at a time: read whole, the text of a file of millions of rows
+    # is held as Python strings before it is stored, several times the memory of the table
+    chunks = []
+    for chunk in pd.read_csv(file, sep="\t", usecols=col_Lst, dtype=read_dtypes,
+                             low_memory=True, chunksize=LOAD_CHUNK_ROWS):
+        for col in int_cols:
+            chunk[col] = chunk[col].astype('Int64')
+        chunks.append(chunk)
+    if not chunks:
+        df = pd.read_csv(file, sep="\t", usecols=col_Lst, dtype=read_dtypes, low_memory=True)
+        for col in int_cols:
+            df[col] = df[col].astype('Int64')
+    else:
+        df = pd.concat(chunks) if len(chunks) > 1 else chunks[0]
     return df
+
+
+def _sqanti_read_dtypes(dtype_Dct):
+    """Types given to read_csv for the columns of ``dtype_Dct`` (text stored by pyarrow,
+    ``Int64`` read as plain numbers), and the ``Int64`` columns to convert after reading."""
+    int_cols = [k for k, v in dtype_Dct.items() if v == 'Int64']
+    read_dtypes = {k: (TEXT_DTYPE if v == 'string' else v) for k, v in dtype_Dct.items()
+                   if v != 'Int64'}
+    return read_dtypes, int_cols
+
+
+def _junction_blocks(jxn_DF):
+    """Yield the rows of the junction table of a sample one chromosome at a time.
+
+    Every junction summary of a sample is computed per splice site (one chromosome),
+    so the long tables they build need only one chromosome at a time. The rows of
+    each chromosome keep their order and their index in the whole table; a table
+    without rows is yielded as it is."""
+    if len(jxn_DF) == 0:
+        yield jxn_DF
+    else:
+        for positions in jxn_DF.groupby('chrom', sort=False, observed=True).indices.values():
+            yield jxn_DF.iloc[positions]
+
+
+def _summarize_junction_table(jxn_DF, class_DF, ref_DF, cfg, sampleID, exp_factor,
+                              exp_factor_val):
+    """Every per-sample summary of the junction table, one chromosome at a time.
+
+    Each summary is computed on each chromosome and combined as computing it on the
+    whole table does: per-isoform counts are sorted by isoform, the site tables of
+    calc_jxn_cv and _summarize_site_offsets are joined in the order of their sort
+    keys, and the counts of the offset and depth histograms are added up.
+
+    Returns a dict with count_jxns_DF, cv_DF, jxn_offset_DF, site_offset_DF,
+    fuzz_depth_DF, jxn_sr_counts and n_junctions."""
+    window = cfg.get('jxn_offset_window', 15)
+    counts, site_parts, offsets, site_offsets, fuzz = [], {}, [], [], []
+    n_junctions, n_supported, n_covered = 0, 0, 0
+    first_block = None
+    for block in _junction_blocks(jxn_DF):
+        n_junctions += len(block)
+        counts.append(_summarize_junctions(block))
+        filtered = block.dropna(subset=['diff_to_Ref_start_site', 'diff_to_Ref_end_site'])
+        if len(filtered) > 0:
+            site_parts[str(block['chrom'].iloc[0])] = _jxn_site_parts(block, class_DF)
+        elif first_block is None:
+            first_block = block
+        offsets.append(_summarize_jxn_offsets(block, sampleID, exp_factor, exp_factor_val,
+                                              window=window))
+        site_offsets.append(_summarize_site_offsets(block, sampleID, exp_factor,
+                                                    exp_factor_val, window=window))
+        fuzz.append(_summarize_fuzz_by_depth(block, sampleID, exp_factor, exp_factor_val,
+                                             window=window))
+        block_supported, block_covered = _jxn_sr_counts(block)
+        n_supported += block_supported
+        n_covered += block_covered
+
+    # Per-isoform counts: a read has all its junctions on one chromosome
+    count_jxns_DF = counts[0]
+    if len(counts) > 1:
+        count_jxns_DF = pd.concat(counts, ignore_index=True).sort_values('isoform',
+                                                                          ignore_index=True)
+
+    # Sites of the starts, then of the ends, each sorted by chromosome as groupby sorts them;
+    # with no site at all, the sites of an empty table, as for the whole table
+    if site_parts:
+        chrom_order = sorted(site_parts)
+        site_parts = [pd.concat([site_parts[c][i] for c in chrom_order], ignore_index=True)
+                      if len(chrom_order) > 1 else site_parts[chrom_order[0]][i] for i in (0, 1)]
+    else:
+        site_parts = _jxn_site_parts(first_block, class_DF)
+    cv_DF = _flag_jxn_cv(site_parts, ref_DF, dropFlag=True)
+    cv_DF['sampleID'] = sampleID
+    cv_DF[exp_factor] = exp_factor_val
+
+    # Histograms of offsets and of imprecision by depth: counts added up per key
+    jxn_offset_DF = offsets[0]
+    offsets = [df for df in offsets if not df.empty]
+    if len(offsets) > 1:
+        jxn_offset_DF = (pd.concat(offsets, ignore_index=True)
+                         .groupby(["site", "offset", "canonical"], observed=True)["count"]
+                         .sum().reset_index())
+        jxn_offset_DF["sampleID"] = sampleID
+        jxn_offset_DF[exp_factor] = exp_factor_val
+        jxn_offset_DF = jxn_offset_DF[["sampleID", exp_factor, "site", "offset", "canonical",
+                                       "count"]]
+    elif offsets:
+        jxn_offset_DF = offsets[0]
+    fuzz_depth_DF = fuzz[0]
+    fuzz = [df for df in fuzz if not df.empty]
+    if len(fuzz) > 1:
+        fuzz_depth_DF = (pd.concat(fuzz, ignore_index=True)
+                         .groupby("depth_bin", observed=True)[["n_sites", "n_imprecise"]]
+                         .sum().reset_index())
+        fuzz_depth_DF["sampleID"] = sampleID
+        fuzz_depth_DF[exp_factor] = exp_factor_val
+        fuzz_depth_DF = fuzz_depth_DF[["sampleID", exp_factor, "depth_bin", "n_sites",
+                                       "n_imprecise"]]
+    elif fuzz:
+        fuzz_depth_DF = fuzz[0]
+
+    # Sites of the reference, sorted by their key as for the whole table
+    site_offset_DF = site_offsets[0]
+    site_offsets = [df for df in site_offsets if not df.empty]
+    if len(site_offsets) > 1:
+        site_offset_DF = pd.concat(site_offsets, ignore_index=True).sort_values(
+            ["ref_key", "site_type"], ignore_index=True)
+    elif site_offsets:
+        site_offset_DF = site_offsets[0]
+
+    return {"count_jxns_DF": count_jxns_DF, "cv_DF": cv_DF, "jxn_offset_DF": jxn_offset_DF,
+            "site_offset_DF": site_offset_DF, "fuzz_depth_DF": fuzz_depth_DF,
+            "jxn_sr_counts": (n_supported, n_covered), "n_junctions": n_junctions}
 
 
 def _column_is_populated(df, col):
@@ -2370,18 +2503,45 @@ def calc_jxn_cv(jxnDF, classDF, refDF, dropFlag=True):
     Returns:
     - Dataframe with cv of each reference donor and acceptor 
     """
+    return _flag_jxn_cv(_jxn_site_parts(jxnDF, classDF), refDF, dropFlag)
+
+def _jxn_site_parts(jxnDF, classDF):
+    """
+    Dispersion of the read junctions around each reference splice site (calc_jxn_cv), before
+    the flags: one table for the junction starts and one for the ends
+
+    Parameters:
+    - jxnDF, dataframe of sqanti jxn file (or the rows of some chromosomes of it)
+    - classDF: dataframe of sqanti classification file
+
+    Returns:
+    - [sites of the junction starts, sites of the junction ends], as _site_dispersion gives them
+    """
     ##Drop all junctions where diff to nearest ref junction cannot be calculated
     filter_jxnDF=jxnDF.dropna(subset=['diff_to_Ref_start_site','diff_to_Ref_end_site'])
     
     filter_jxnDF=pd.merge(filter_jxnDF, classDF[['isoform', 'associated_gene']], on='isoform', how='left')
     
+    return [_site_dispersion(filter_jxnDF, 'genomic_start_coord', 'diff_to_Ref_start_site'),
+            _site_dispersion(filter_jxnDF, 'genomic_end_coord', 'diff_to_Ref_end_site')]
+
+def _flag_jxn_cv(site_parts, refDF, dropFlag=True):
+    """
+    Flags of calc_jxn_cv on the dispersion of the junction starts and ends around each site
+
+    Parameters:
+    - site_parts: [sites of the junction starts, sites of the junction ends] (_jxn_site_parts)
+    - refDF: dataframe with column 'gene_id' that contains all reference genes
+    - dropFlag: flag to drop jxns in novel genes or jxns associated with multiple genes
+
+    Returns:
+    - Dataframe with cv of each reference donor and acceptor
+    """
     ref_genes = refDF['gene_id'].unique()
     parts = []
     ##The junction start is the donor on + and the acceptor on -; the end, the reverse
-    for coord_col, diff_col, donor_strand, acceptor_strand in (
-            ('genomic_start_coord', 'diff_to_Ref_start_site', '+', '-'),
-            ('genomic_end_coord', 'diff_to_Ref_end_site', '-', '+')):
-        partDF = _site_dispersion(filter_jxnDF, coord_col, diff_col)
+    for partDF, donor_strand, acceptor_strand in ((site_parts[0], '+', '-'),
+                                                  (site_parts[1], '-', '+')):
         partDF['flag_multi_gene'] = np.where(partDF['gene_count'] > 1, 1, 0)
         partDF['flag_annotated_gene'] = np.where(partDF['associated_gene'].isin(ref_genes), 1, 0)
         partDF['flag_donor'] = np.where(partDF['strand'] == donor_strand, 1, 0)
@@ -2413,17 +2573,23 @@ def flag_ref_monoexon(inRef):
     Returns:
     - Dataframe with all reference gene ids and flag if it has a monoexon transcript or not
     """
-    # Get exon counts from reference GTF (comment='#' skips GTF header lines)
-    refgtf = pd.read_csv(inRef, names=['chr','source','feature','start','end','score',
-                                       'strand','frame','attribute'], sep="\t",
-                         comment='#', low_memory=False)
-    refexon = refgtf[refgtf["feature"] == "exon"].copy()
-
-    # Vectorized extraction of gene_id / transcript_id from the GTF attribute
-    # column (format: key "value"; ...). Replaces a fragile per-row parser and
-    # yields the same unquoted IDs it produced.
-    refexon["gene_id"] = refexon["attribute"].str.extract(r'gene_id "([^"]+)"')
-    refexon["transcript_id"] = refexon["attribute"].str.extract(r'transcript_id "([^"]+)"')
+    # Get exon counts from reference GTF (comment='#' skips GTF header lines). Only the feature
+    # and attribute columns are read, a chunk at a time, and only the gene and transcript IDs of
+    # the exons are kept: the whole GTF as text takes GBs.
+    reader = pd.read_csv(inRef, names=['chr','source','feature','start','end','score',
+                                       'strand','frame','attribute'], usecols=['feature', 'attribute'],
+                         sep="\t", comment='#', dtype=str, chunksize=REF_GTF_CHUNK_LINES)
+    exon_ids = []
+    for chunk in reader:
+        exons = chunk.loc[chunk["feature"] == "exon", "attribute"]
+        # Vectorized extraction of gene_id / transcript_id from the GTF attribute
+        # column (format: key "value"; ...). Replaces a fragile per-row parser and
+        # yields the same unquoted IDs it produced.
+        exon_ids.append(pd.DataFrame({
+            "feature": "exon",
+            "gene_id": exons.str.extract(r'gene_id "([^"]+)"', expand=False),
+            "transcript_id": exons.str.extract(r'transcript_id "([^"]+)"', expand=False)}))
+    refexon = pd.concat(exon_ids, ignore_index=True)
     missing = refexon["transcript_id"].isna()
     if missing.any():
         reads_logger.warning(f"transcript_id not found on {int(missing.sum())} exon line(s) of {inRef}")
@@ -2742,7 +2908,18 @@ def _summarize_fuzz_by_depth(jxn_DF, sampleID, exp_factor, exp_factor_val,
     return out[cols]
 
 
-def _summarize_support(class_DF, jxn_DF, sampleID, exp_factor, exp_factor_val):
+def _jxn_sr_counts(jxn_DF):
+    """Junctions with short-read coverage (>0 unique reads) and junctions with any coverage
+    value, for perc_jxn_SR_supported; (0, 0) when the column is absent or all-NaN."""
+    result = (0, 0)
+    if _column_is_populated(jxn_DF, "total_coverage_unique"):
+        cov = pd.to_numeric(jxn_DF["total_coverage_unique"], errors="coerce").dropna()
+        result = (int((cov > 0).sum()), len(cov))
+    return result
+
+
+def _summarize_support(class_DF, jxn_DF, sampleID, exp_factor, exp_factor_val,
+                       jxn_sr_counts=None):
     """B11/B12/B13 — one row of orthogonal-support scalars for a sample.
 
     From the classification table's optional evidence columns (present only when
@@ -2756,7 +2933,9 @@ def _summarize_support(class_DF, jxn_DF, sampleID, exp_factor, exp_factor_val):
     and from the junction table:
       perc_jxn_SR_supported  B13 % of junctions with short-read coverage (>0 unique reads)
     Every scalar is NaN when its source column is absent or all-NaN, so a sample
-    with no evidence contributes an all-NaN row and the downstream views no-op."""
+    with no evidence contributes an all-NaN row and the downstream views no-op.
+    With ``jxn_sr_counts`` (``_jxn_sr_counts`` summed over the junction table read a
+    chromosome at a time), ``jxn_DF`` is not used."""
     def _truthy_frac(df, col):
         if not _column_is_populated(df, col):
             return np.nan
@@ -2775,10 +2954,8 @@ def _summarize_support(class_DF, jxn_DF, sampleID, exp_factor, exp_factor_val):
         v = pd.to_numeric(df[col], errors="coerce").dropna()
         return float(v.median()) if len(v) else np.nan
 
-    perc_jxn_sr = np.nan
-    if _column_is_populated(jxn_DF, "total_coverage_unique"):
-        cov = pd.to_numeric(jxn_DF["total_coverage_unique"], errors="coerce").dropna()
-        perc_jxn_sr = float((cov > 0).mean() * 100) if len(cov) else np.nan
+    n_supported, n_covered = _jxn_sr_counts(jxn_DF) if jxn_sr_counts is None else jxn_sr_counts
+    perc_jxn_sr = float(n_supported / n_covered * 100) if n_covered else np.nan
 
     return pd.DataFrame([{
         "sampleID": sampleID, exp_factor: exp_factor_val,
@@ -2963,7 +3140,7 @@ def proc_samples(args, design_file, ref):
     
     class_cols = ['isoform','chrom','strand','exons','associated_gene','associated_transcript','structural_category','subcategory',
                     'length', 'RTS_stage','perc_A_downstream_TTS','ref_length','ref_exons','all_canonical',
-                    'diff_to_gene_TSS','diff_to_gene_TTS', "jxn_string", "jxnHash",
+                    'diff_to_gene_TSS','diff_to_gene_TTS', "jxnHash",
                     # B11/B12/B13 orthogonal-support columns (present only when the
                     # matching assay was supplied to SQANTI3; tolerant load skips any
                     # that are absent, and the views no-op when they are all-NaN).
@@ -2974,7 +3151,7 @@ def proc_samples(args, design_file, ref):
     class_dtypes = {'isoform': 'string', 'chrom': 'string', 'strand': 'string', 'exons': 'Int64', 'associated_gene': 'string','associated_transcript': 'string',
                     'structural_category': 'string', 'subcategory': 'string','length': 'Int64', 'RTS_stage': 'boolean', 'perc_A_downstream_TTS': float,
                     'ref_length': 'Int64','ref_exons': 'Int64', 'all_canonical': 'string',
-                    'diff_to_gene_TSS': 'Int64', 'diff_to_gene_TTS': 'Int64', 'jxn_string':'string', "jxnHash":'string',
+                    'diff_to_gene_TSS': 'Int64', 'diff_to_gene_TTS': 'Int64', "jxnHash":'string',
                     'within_CAGE_peak': 'string', 'dist_to_CAGE_peak': 'Float64',
                     'within_polyA_site': 'string', 'dist_to_polyA_site': 'Float64',
                     'polyA_motif_found': 'string', 'ratio_TSS': 'Float64'}
@@ -2992,10 +3169,6 @@ def proc_samples(args, design_file, ref):
         else:
             exp_factor_val = row[exp_factor]
         
-        reads_logger.info("Loading junction file: "+ sampleID)
-        jxn_DF = load_sqanti_file(jxn_file, jxn_cols, jxn_dtypes)
-        #jxn_DF = load_sqanti_file(jxn_file, jxn_cols)
-        
         reads_logger.info("Loading classification file: "+ sampleID)
         # Tolerant: the optional CAGE/polyA/short-read support columns are absent in
         # evidence-free or older SQANTI3 output, and must not break the load.
@@ -3004,9 +3177,18 @@ def proc_samples(args, design_file, ref):
     
         ##Merge in ref DF
         class_DF = merge_dfs(class_DF, ref_DF, 'associated_gene', 'gene_id', 'left')
+
+        ##Summaries of the junction file, one chromosome at a time: it has several rows per
+        ##read, and the long tables built from them for all the reads of a sample of
+        ##millions of reads took most of the memory of this stage
+        reads_logger.info("Loading junction file: "+ sampleID)
+        jxn_DF = load_sqanti_file(jxn_file, jxn_cols, jxn_dtypes)
+        jxn_summaries = _summarize_junction_table(jxn_DF, class_DF, ref_DF, args.cfg(), sampleID,
+                                                  exp_factor, exp_factor_val)
+        del jxn_DF
     
         ##Get number of novel, known canonical and non-canonical junctions
-        count_jxns_DF = _summarize_junctions(jxn_DF)
+        count_jxns_DF = jxn_summaries["count_jxns_DF"]
 
         # Total canonical/novel junctions for this sample
         nov_can_DF = count_jxns_DF.drop('isoform', axis=1).sum().to_frame().transpose()
@@ -3030,33 +3212,22 @@ def proc_samples(args, design_file, ref):
 
         err_DF = _summarize_errors(class_DF, args.cfg()['intrapriming_perc_A_cutoff'], sampleID, exp_factor, exp_factor_val)
 
-        ##Calculate junction cv for each of the samples
-        cv_DF = calc_jxn_cv(jxn_DF, class_DF, ref_DF, dropFlag=True)
-        cv_DF['sampleID'] = sampleID
-        cv_DF[exp_factor] = exp_factor_val
-
-        ##Signed splice-site offset spectrum (fuzziness) for each sample
-        jxn_offset_DF = _summarize_jxn_offsets(
-            jxn_DF, sampleID, exp_factor, exp_factor_val,
-            window=args.cfg().get('jxn_offset_window', 15))
+        ##Junction cv, signed splice-site offset spectrum (fuzziness), per reference-site
+        ##median offset (F7 fuzziness concordance) and imprecision vs junction read depth
+        ##(F4; no-op when coverage is absent) for each sample
+        cv_DF = jxn_summaries["cv_DF"]
+        jxn_offset_DF = jxn_summaries["jxn_offset_DF"]
+        site_offset_DF = jxn_summaries["site_offset_DF"]
+        fuzz_depth_DF = jxn_summaries["fuzz_depth_DF"]
 
         ##5'/3' completeness digest for each sample
         completeness_DF = _summarize_completeness(
             class_DF, sampleID, exp_factor, exp_factor_val,
             window=args.cfg().get('completeness_window', 50))
 
-        ##Per reference-site median offset (F7 fuzziness concordance)
-        site_offset_DF = _summarize_site_offsets(
-            jxn_DF, sampleID, exp_factor, exp_factor_val,
-            window=args.cfg().get('jxn_offset_window', 15))
-
-        ##Imprecision vs junction read depth (F4); no-op when coverage is absent
-        fuzz_depth_DF = _summarize_fuzz_by_depth(
-            jxn_DF, sampleID, exp_factor, exp_factor_val,
-            window=args.cfg().get('jxn_offset_window', 15))
-
         ##Orthogonal-support scalars (B11/B12/B13); all-NaN when no evidence supplied
-        support_DF = _summarize_support(class_DF, jxn_DF, sampleID, exp_factor, exp_factor_val)
+        support_DF = _summarize_support(class_DF, None, sampleID, exp_factor, exp_factor_val,
+                                        jxn_sr_counts=jxn_summaries["jxn_sr_counts"])
 
         ##Store all summary dataframes in dictionaries
         gene_count_dfs[sampleID] = gene_count_DF
@@ -3067,7 +3238,7 @@ def proc_samples(args, design_file, ref):
         completeness_dfs[sampleID] = completeness_DF
         site_offset_dfs[sampleID] = site_offset_DF
         fuzz_depth_dfs[sampleID] = fuzz_depth_DF
-        jxn_count_by_sample[sampleID] = int(len(jxn_DF))
+        jxn_count_by_sample[sampleID] = int(jxn_summaries["n_junctions"])
         support_dfs[sampleID] = support_DF
         err_dfs[sampleID] = err_DF
         fsm_dfs[sampleID] = FSM_DF
@@ -3079,7 +3250,6 @@ def proc_samples(args, design_file, ref):
         reads_logger.info(sampleID + " done processing")
         del(cv_DF)
         del(class_DF)
-        del(jxn_DF)
         reads_logger.debug("Memory cleared for next sample")
 
     _run_parallel(_one, [row for _, row in design_DF.iterrows()], getattr(args, 'jobs', 1))
