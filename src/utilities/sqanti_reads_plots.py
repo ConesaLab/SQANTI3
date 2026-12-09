@@ -442,6 +442,7 @@ _SUMMARY_FLAG_COL = {
     'perc_5p_within_window': 9,
     'perc_3p_within_window': 10,
     'perc_sites_imprecise': 11,
+    'perc_reads_unaligned': 12,
 }
 _FLAG_BG = {"warn": "#FFE0B2", "fail": "#FFCDD2"}
 _FLAG_FG = {"warn": "#B45309", "fail": "#B71C1C"}
@@ -455,7 +456,7 @@ def _render_summary_table_page(pdf, per_sample, samples, thresholds):
     bold and tinted with the flag color, and the Overall cell is flag-colored."""
     headers = ["Sample", "Reads", "Genes", "Median len", "% >1kb", "% FSM",
                "% intra-prim", "% RTS", "% non-canon", "% 5' compl", "% 3' compl",
-               "% fuzzy sites", "Overall"]
+               "% fuzzy sites", "% unaligned", "Identity", "Overall"]
     rows = []
     for s in samples:
         m = per_sample[s]
@@ -469,6 +470,8 @@ def _render_summary_table_page(pdf, per_sample, samples, thresholds):
             (f'{m["perc_5p_within_window"]:.1f}' if m.get("perc_5p_within_window") is not None else "—"),
             (f'{m["perc_3p_within_window"]:.1f}' if m.get("perc_3p_within_window") is not None else "—"),
             (f'{m["perc_sites_imprecise"]:.1f}' if m.get("perc_sites_imprecise") is not None else "—"),
+            (f'{m["perc_reads_unaligned"]:.1f}' if m.get("perc_reads_unaligned") is not None else "—"),
+            (f'{m["median_identity"]:.1f}' if m.get("median_identity") is not None else "—"),
             m["overall_flag"].upper(),
         ])
 
@@ -1455,6 +1458,11 @@ def assemble_scorecard_metrics(samples, length_DF=None, err_DF=None,
     drift = _idx(drift_metrics.get("per_sample") if drift_metrics else None, "mean_jsd")
 
     # B11/B12/B13 orthogonal-support scalars (absent unless the assay was supplied).
+    # Alignment summary of each sample (absent with QC folders from an older SQANTI3).
+    unaligned = _idx(length_DF, "perc_reads_unaligned")
+    supplementary = _idx(length_DF, "perc_reads_supplementary")
+    identity = _idx(length_DF, "median_identity")
+
     cage = _idx(support_DF, "perc_within_cage")
     polya = _idx(support_DF, "perc_within_polya")
     sr = _idx(support_DF, "perc_jxn_SR_supported")
@@ -1478,6 +1486,9 @@ def assemble_scorecard_metrics(samples, length_DF=None, err_DF=None,
             "perc_within_cage": cage.get(s),
             "perc_within_polya": polya.get(s),
             "perc_jxn_SR_supported": sr.get(s),
+            "perc_reads_unaligned": unaligned.get(s),
+            "perc_reads_supplementary": supplementary.get(s),
+            "median_identity": identity.get(s),
         })
     return out
 
@@ -2735,6 +2746,50 @@ def _summarize_length(class_DF, sampleID, exp_factor, exp_factor_val):
     return length_summary_DF
 
 
+# Columns that _summarize_alignment adds to the length summary of a sample
+ALIGNMENT_SUMMARY_COLS = ['input_reads', 'aligned_reads', 'perc_reads_unaligned',
+                          'perc_reads_supplementary', 'perc_reads_mapq0', 'median_identity']
+
+
+def _summarize_alignment(summary_file):
+    """Alignment summary of a sample, from the table its SQANTI3-QC wrote
+    (<sampleID>_alignment_summary.txt, see summarize_alignments in src/helpers.py).
+
+    The classification only holds the reads with a primary alignment, so every other
+    percentage of the report is over the aligned reads; these columns tell how many reads
+    did not align (over all the reads), and how many aligned reads were split into
+    supplementary (chimeric) alignments, map equally well elsewhere (MAPQ 0), and their
+    median gap-compressed identity to the genome (%, as cramino reports it). A QC folder
+    from an older SQANTI3, without the table, gives NaN in every column.
+
+    :param summary_file: alignment summary table of the sample
+    :return: dict with one value per column of ALIGNMENT_SUMMARY_COLS
+    """
+    result = {col: np.nan for col in ALIGNMENT_SUMMARY_COLS}
+    if os.path.isfile(summary_file):
+        table = pd.read_csv(summary_file, sep='\t', dtype={'value': str})
+        counts = table[table['value'] == 'all'].set_index('measure')['reads']
+        reads, mapped = counts.get('reads', 0), counts.get('mapped', 0)
+        result['input_reads'] = reads
+        result['aligned_reads'] = mapped
+        if reads > 0:
+            result['perc_reads_unaligned'] = counts.get('unmapped', 0) / reads * 100
+        if mapped > 0:
+            result['perc_reads_supplementary'] = counts.get('supplementary', 0) / mapped * 100
+            mapq = table[table['measure'] == 'mapq']
+            result['perc_reads_mapq0'] = (mapq.loc[mapq['value'].astype(float) == 0, 'reads'].sum()
+                                          / mapped * 100)
+        identity = table[table['measure'] == 'identity'].copy()
+        if not identity.empty:
+            identity['value'] = identity['value'].astype(float)
+            identity = identity.sort_values('value')
+            # Median of the histogram: the first identity reached by half of the reads
+            half = identity['reads'].cumsum() >= identity['reads'].sum() / 2
+            result['median_identity'] = identity.loc[half, 'value'].iloc[0] * 100
+
+    return result
+
+
 def _summarize_errors(class_DF, ip_cutoff, sampleID, exp_factor, exp_factor_val):
     """Artefact-read counts/percentages: RT-switching, intra-priming, non-canonical."""
     total_reads = len(class_DF)
@@ -3206,6 +3261,11 @@ def proc_samples(args, design_file, ref):
         NNC_DF = _summarize_subcategory(class_DF, categories, ['novel_not_in_catalog'], sampleID, exp_factor, exp_factor_val)
         ujc_count_DF = _summarize_ujc(class_DF, sampleID, exp_factor, exp_factor_val)
         length_summary_DF = _summarize_length(class_DF, sampleID, exp_factor, exp_factor_val)
+        ##Reads that aligned, chimeric reads, mapping quality and identity, from the table that
+        ##the SQANTI3-QC of the sample writes next to its junctions
+        alignment_file = os.path.join(os.path.dirname(jxn_file), f"{sampleID}_alignment_summary.txt")
+        for col, value in _summarize_alignment(alignment_file).items():
+            length_summary_DF[col] = value
 
         ##Length arrays for violin plot
         length_Dct[sampleID] = np.array(class_DF['length'])

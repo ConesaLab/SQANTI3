@@ -80,5 +80,9 @@ def qc_argparse():
     # the classification, the junctions and the corrected GTF. The QC then writes no corrected
     # FASTA, sorted BAM or indels table, and its alignment SAM without sequences and qualities
     ap.set_defaults(alignment_outputs=True)
+    # Not an option either: SQANTI-reads sets it to True so that the QC of each sample also
+    # writes the alignment summary of its reads (aligned, unaligned, chimeric, mapping quality
+    # and identity), which the classification alone cannot give
+    ap.set_defaults(alignment_summary=False)
 
     return ap

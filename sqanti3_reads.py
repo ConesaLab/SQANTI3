@@ -332,6 +332,8 @@ def _run_qc_in_process(cmd, genome_dict, reference, keep_intermediates):
     # The QC writes no corrected FASTA, sorted BAM or indels table that would be removed below,
     # and keeps its copy of the alignments without sequences
     qc_args.alignment_outputs = keep_intermediates
+    # The report of SQANTI-reads shows how many reads aligned, which the classification cannot tell
+    qc_args.alignment_summary = True
     # A chunk killed for lack of memory ends this sample as a killed process would, so that
     # SQANTI-reads tells it from other errors
     try:
@@ -340,11 +342,12 @@ def _run_qc_in_process(cmd, genome_dict, reference, keep_intermediates):
         reads_logger.error(str(error))
         sys.exit(KILLED_EXIT_CODE)
     # After the QC, SQANTI-reads only reads the classification and the corrected GTF (UJC
-    # step) and the junctions (tables and report) of the sample
+    # step), and the junctions and the alignment summary (tables and report) of the sample
     if not keep_intermediates:
         remove_qc_intermediates(qc_args.dir, {f"{qc_args.output}_classification.txt",
                                               f"{qc_args.output}_junctions.txt",
-                                              f"{qc_args.output}_corrected.gtf", "logs"})
+                                              f"{qc_args.output}_corrected.gtf",
+                                              f"{qc_args.output}_alignment_summary.txt", "logs"})
 
 def _run_qc_samples(args, qc_cmds):
     """Run the SQANTI3-QC commands of the samples, several at once within the CPU budget.

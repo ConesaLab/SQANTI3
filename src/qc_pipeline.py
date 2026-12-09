@@ -60,7 +60,8 @@ def run(args, genome_dict=None, reference=None):
                         minimap2_preset=args.minimap2_preset, minimap2_args=args.minimap2_args,
                         minimap2_index=args.minimap2_index,
                         write_fasta=needs_corrected_fasta(args),
-                        alignment_outputs=args.alignment_outputs)
+                        alignment_outputs=args.alignment_outputs,
+                        alignment_summary=getattr(args, 'alignment_summary', False))
     
     cdsDict = predictORF(args.dir, args.include_ORF, args.orf_input, 
                          corrFASTA, corrORF,args.psauron_threshold, args.cpus)

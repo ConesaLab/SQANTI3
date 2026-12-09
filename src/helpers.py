@@ -6,7 +6,7 @@ import itertools
 import subprocess
 
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Dict, Iterator, Optional
 from Bio import SeqIO #type: ignore
 from Bio.SeqIO.FastaIO import SimpleFastaParser #type: ignore
@@ -320,6 +320,126 @@ def warn_unmapped(n_unmapped, unmapped_file, in_chunk=False):
         qc_logger.warning(f"{n_unmapped} isoforms could not be aligned to the genome and are not included "
                           f"in the SQANTI3 output. They are listed in {unmapped_file}")
 
+def get_alignment_summary_name(outdir, prefix):
+    corrPathPrefix = os.path.abspath(os.path.join(outdir, prefix))
+    return corrPathPrefix + "_alignment_summary.txt"
+
+# Operations of a CIGAR string, as (length, operation) pairs
+CIGAR_OPERATION_REX = re.compile(r'(\d+)([MIDNSHP=X])')
+# Edit distance to the reference (NM tag) among the optional fields of a SAM record
+NM_TAG_REX = re.compile(r'(?:^|\t)NM:i:(\d+)')
+# Rows of the alignment summary that count reads, in the order they are written; the
+# histograms of the mapping quality ('mapq') and of the identity ('identity') follow them
+ALIGNMENT_READ_COUNTS = ("reads", "mapped", "unmapped", "supplementary")
+
+def alignment_identity(cigar: str, tags: str) -> float | None:
+    """
+    Gap-compressed identity of one alignment, as cramino (NanoPack2) reports it: an insertion or a
+    deletion counts as one difference whatever its length, so that a few long deletions do not
+    hide the error rate of the reads, and introns (N) and clipped bases are not counted.
+    identity = 1 - (mismatches + gaps) / (aligned bases + gaps), with the mismatches taken from the
+    NM tag (which also counts the inserted and deleted bases) or, without it, from the X
+    operations of a CIGAR string with =/X.
+
+    :param cigar: CIGAR string of the alignment
+    :param tags: optional fields of the SAM record, tab-separated
+    :return: identity between 0 and 1, or None without NM tag or =/X operations
+    """
+    aligned = 0
+    gap_bases = 0
+    gaps = 0
+    mismatches_x = 0
+    has_match_ops = False
+    for length, operation in CIGAR_OPERATION_REX.findall(cigar):
+        if operation in 'M=X':
+            aligned += int(length)
+            has_match_ops = has_match_ops or operation != 'M'
+            if operation == 'X':
+                mismatches_x += int(length)
+        elif operation in 'ID':
+            gap_bases += int(length)
+            gaps += 1
+    nm_tag = NM_TAG_REX.search(tags)
+    if nm_tag is not None:
+        mismatches = int(nm_tag.group(1)) - gap_bases
+    elif has_match_ops:
+        mismatches = mismatches_x
+    else:
+        mismatches = None
+    result = None
+    if mismatches is not None and aligned + gaps > 0:
+        result = 1 - (mismatches + gaps) / (aligned + gaps)
+
+    return result
+
+def write_alignment_summary(counts: Counter, out_file: str) -> None:
+    """
+    Write an alignment summary table: one row per measure and value, with its number of reads.
+    The read counts come first (value 'all'), then the mapping qualities and the identities
+    (rounded to 0.001) of the primary alignments, in increasing order.
+
+    :param counts: reads per (measure, value)
+    :param out_file: path of the table
+    """
+    histograms = sorted((key for key in counts if key[0] not in ALIGNMENT_READ_COUNTS),
+                        key=lambda key: (key[0] != 'mapq', float(key[1])))
+    with open(out_file, 'w') as out:
+        out.write("measure\tvalue\treads\n")
+        for measure in ALIGNMENT_READ_COUNTS:
+            out.write(f"{measure}\tall\t{counts[(measure, 'all')]}\n")
+        for measure, value in histograms:
+            out.write(f"{measure}\t{value}\t{counts[(measure, value)]}\n")
+
+def summarize_alignments(sam_file: str, n_unmapped: int, out_file: str) -> None:
+    """
+    Alignment summary of the reads, for the report of SQANTI-reads: the reads (aligned plus not
+    aligned), those with a primary alignment, those that did not align, those that were also split
+    into supplementary alignments (chimeric reads), and the mapping quality and gap-compressed
+    identity (alignment_identity) of the primary alignments. The classification only holds the
+    aligned reads, so without this table a sample where few reads aligned looks normal.
+    The table holds counts only, so the tables of the chunks add up (combine_alignment_summaries).
+
+    :param sam_file: alignments of the reads
+    :param n_unmapped: reads that did not align (report_unmapped_isoforms)
+    :param out_file: alignment summary table (write_alignment_summary)
+    """
+    counts = Counter()
+    supplementary_ids = set()
+    with open(sam_file) as f:
+        for line in f:
+            if not line.startswith('@'):
+                fields = line.split('\t', 11)
+                flag = int(fields[1])
+                if flag & 2048:
+                    supplementary_ids.add(fields[0])
+                elif fields[2] != '*' and not flag & (4 | 256):
+                    counts[("mapped", "all")] += 1
+                    counts[("mapq", fields[4])] += 1
+                    identity = alignment_identity(fields[5], fields[11] if len(fields) > 11 else '')
+                    if identity is not None:
+                        counts[("identity", f"{identity:.3f}")] += 1
+    counts[("unmapped", "all")] = n_unmapped
+    counts[("supplementary", "all")] = len(supplementary_ids)
+    counts[("reads", "all")] = counts[("mapped", "all")] + n_unmapped
+    write_alignment_summary(counts, out_file)
+
+def combine_alignment_summaries(in_files: list[str], out_file: str) -> None:
+    """
+    Add up the alignment summaries of the chunks of a run (summarize_alignments). A read and all
+    its records go to the same chunk, so the counts of the chunks do not overlap.
+
+    :param in_files: alignment summaries of the chunks
+    :param out_file: alignment summary of the run
+    """
+    counts = Counter()
+    for in_file in in_files:
+        with open(in_file) as h:
+            next(h)
+            for line in h:
+                measure, value, reads = line.rstrip('\n').split('\t')
+                counts[(measure, value)] += int(reads)
+    write_alignment_summary(counts, out_file)
+
 def get_isoform_hits_name(outdir, prefix):
     corrPathPrefix = os.path.abspath(os.path.join(outdir, prefix))
     isoform_hits_name = corrPathPrefix + "_isoform_hits.txt"
@@ -541,7 +661,8 @@ def sequence_correction(
     minimap2_args: str = "",
     minimap2_index: Optional[str] = None,
     write_fasta: bool = True,
-    alignment_outputs: bool = True
+    alignment_outputs: bool = True,
+    alignment_summary: bool = False
     ) -> None:
     """
     Use the reference genome to correct the sequences (unless a pre-corrected GTF is given)
@@ -554,6 +675,8 @@ def sequence_correction(
     alignment_outputs: False when only the classification, the junctions and the corrected GTF are
     kept (SQANTI-reads): the aligned input is written to corrSAM without sequences and qualities, and
     the alignments give no corrected FASTA unless write_fasta asks for it
+    alignment_summary: also write the alignment summary of the reads (summarize_alignments), for
+    the report of SQANTI-reads
     """
     qc_logger.info("**** Correcting sequences")
     corrGTF, corrSAM, corrFASTA, _ , _ = get_corr_filenames(outdir, output)
@@ -585,6 +708,8 @@ def sequence_correction(
             unmapped_file = get_unmapped_name(outdir, output)
             n_unmapped = report_unmapped_isoforms(None if aligned else isoforms, corrSAM, unmapped_file)
             warn_unmapped(n_unmapped, unmapped_file, in_chunk=chunks > 1)
+            if alignment_summary:
+                summarize_alignments(corrSAM, n_unmapped, get_alignment_summary_name(outdir, output))
 
             # The renamed copy of the input is only needed until here, and it is rebuilt on every run.
             # Remove it: for SQANTI-reads it is a full copy of the reads.

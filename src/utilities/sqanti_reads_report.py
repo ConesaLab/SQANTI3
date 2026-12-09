@@ -375,6 +375,12 @@ def _compute_summary(length_DF, err_DF, all_gene_percs_pivot_DF, gene_agg_DF, ar
             compl_5p = cpi["perc_5p_within_window"].astype(float).to_dict()
             compl_3p = cpi["perc_3p_within_window"].astype(float).to_dict()
 
+    def _optional(sample, col):
+        # Value of a column of the length summary that may be missing or NaN (the
+        # alignment summary of QC folders from an older SQANTI3), as float or None
+        value = length_idx.at[sample, col] if col in length_idx.columns else None
+        return None if value is None or pd.isna(value) else float(value)
+
     per_sample = {}
     for s in samples:
         metrics = {
@@ -390,6 +396,10 @@ def _compute_summary(length_DF, err_DF, all_gene_percs_pivot_DF, gene_agg_DF, ar
             "perc_sites_imprecise": float(imprecise[s]) if s in imprecise else None,
             "perc_5p_within_window": float(compl_5p[s]) if s in compl_5p else None,
             "perc_3p_within_window": float(compl_3p[s]) if s in compl_3p else None,
+            "perc_reads_unaligned": _optional(s, "perc_reads_unaligned"),
+            "perc_reads_supplementary": _optional(s, "perc_reads_supplementary"),
+            "perc_reads_mapq0": _optional(s, "perc_reads_mapq0"),
+            "median_identity": _optional(s, "median_identity"),
         }
         flags = {m: _flag_for(metrics.get(m), spec) for m, spec in thresholds.items()}
         metrics["flags"] = flags
@@ -405,7 +415,7 @@ def _summary_html(per_sample, samples, thresholds=QC_THRESHOLDS):
     # Metrics table
     head_cols = ["Sample", "Reads", "Genes", "Median len", "% &gt;1kb", "% FSM",
                  "% intra-prim", "% RTS", "% non-canon", "% 5' compl", "% 3' compl",
-                 "% fuzzy sites", "Overall"]
+                 "% fuzzy sites", "% unaligned", "Identity", "Overall"]
     rows = []
     for s in samples:
         m = per_sample[s]
@@ -427,6 +437,9 @@ def _summary_html(per_sample, samples, thresholds=QC_THRESHOLDS):
              "perc_3p_within_window"),
             ((f'{m["perc_sites_imprecise"]:.1f}' if m["perc_sites_imprecise"] is not None else "—"),
              "perc_sites_imprecise"),
+            ((f'{m["perc_reads_unaligned"]:.1f}' if m["perc_reads_unaligned"] is not None else "—"),
+             "perc_reads_unaligned"),
+            ((f'{m["median_identity"]:.1f}' if m["median_identity"] is not None else "—"), None),
         ]
         tds = []
         for val, metric in cells:

@@ -15,7 +15,7 @@ from src.qc_pipeline import finalize_isoforms, run
 from src.parsers import read_genome, reference_by_chromosome
 from src.helpers import (
     align_isoforms, alignment_sam_lines, AlignmentGenomeCheck, without_sequence, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, 
-    get_supplementary_name, get_unmapped_name, get_corr_bam_name, needs_corrected_fasta, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
+    get_supplementary_name, get_unmapped_name, get_alignment_summary_name, combine_alignment_summaries, get_corr_bam_name, needs_corrected_fasta, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
 from src.qc_output import cleanup, generate_report, generate_tusco_report
 from src.commands import killed_by_sigkill
 from src.module_logging import qc_logger
@@ -539,6 +539,10 @@ def combine_alignment_outputs(args, split_dirs):
     unmapped_file = get_unmapped_name(args.dir, args.output)
     n_unmapped = concat_tables([get_unmapped_name(d, args.output) for d in split_dirs], unmapped_file)
     warn_unmapped(n_unmapped, unmapped_file)
+
+    if getattr(args, 'alignment_summary', False):
+        combine_alignment_summaries([get_alignment_summary_name(d, args.output) for d in split_dirs],
+                                    get_alignment_summary_name(args.dir, args.output))
 
 def combine_split_runs(args, split_dirs, genome_dict=None):
     """
