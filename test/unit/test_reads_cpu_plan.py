@@ -5,12 +5,13 @@ Unit tests for the way SQANTI-reads shares its CPUs among the samples
 (sample_cpu_plan, thread_jobs, the -j/-n parser) and for run_workers,
 which runs the samples and the chunks in their own processes.
 
-Version: 1.0
+Version: 1.1
 Author: Adrian Berenguer-Agustí (I2SysBio-CSIC)
-Date: 2026-12-07
+Date: 2026-12-09
 """
 import argparse
 import os
+import signal
 import sys
 from types import SimpleNamespace
 
@@ -88,6 +89,11 @@ def _fail():
     sys.exit(1)
 
 
+def _kill_self():
+    """Worker killed by SIGKILL, as the kernel kills one out of memory."""
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
 class TestRunWorkers:
     """Every worker runs, and a failed one stops the run."""
 
@@ -100,6 +106,12 @@ class TestRunWorkers:
     def test_failure_is_reported(self, tmp_path):
         workers = [("ok", _write, (str(tmp_path / "ok.txt"), "x")),
                    ("bad", _fail, ())]
-        with pytest.raises(RuntimeError, match="bad"):
+        with pytest.raises(RuntimeError, match=r"bad \(exit code 1\)"):
             run_workers(workers, 2, shared_inputs=True)
         assert (tmp_path / "ok.txt").exists()
+
+    def test_killed_worker_exit_code(self):
+        # A worker killed by the kernel for lack of memory ends with -9
+        workers = [("oom", _kill_self, ())]
+        with pytest.raises(RuntimeError, match=r"oom \(exit code -9\)"):
+            run_workers(workers, 1, shared_inputs=True)

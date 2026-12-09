@@ -234,7 +234,9 @@ def run_workers(workers, max_workers, shared_inputs):
     :param shared_inputs: whether the workers share inputs already read by this
                           process (forked workers); otherwise each reads its own
                           and the launches are spaced to let memory settle
-    :raises RuntimeError: if any worker ends with a non-zero exit code
+    :raises RuntimeError: if any worker ends with a non-zero exit code. The message gives the
+        exit code of each failed worker: -9 is a worker killed by SIGKILL, which the kernel
+        sends when the job runs out of memory
     """
     pending = list(workers)
     active = []
@@ -263,7 +265,7 @@ def run_workers(workers, max_workers, shared_inputs):
     for label, p in launched:
         p.join()
         if p.exitcode != 0:
-            failed.append(label)
+            failed.append(f"{label} (exit code {p.exitcode})")
     if failed:
         raise RuntimeError(f"These runs failed: {', '.join(failed)}. See their logs.")
 
