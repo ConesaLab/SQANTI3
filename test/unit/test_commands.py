@@ -72,3 +72,20 @@ def test_minimap2_default_max_intron(default_args, tester_logger, monkeypatch):
     cmd = get_aligner_command("minimap2", **default_args, logger=tester_logger)
     expected = "minimap2 -ax splice --secondary=no -C5 -uf -G 2000000 -t 4 genome.fa iso.fa > out.sam"
     assert cmd == expected
+
+
+def test_genepred_in_pieces_is_identical(tmp_path, monkeypatch):
+    """Converting the GTF a few transcripts at a time gives the genePred of the whole GTF."""
+    import shutil
+    from src import commands
+    gtf = os.path.join(main_path, "test", "test_data", "isoforms", "test_isoforms.gtf")
+    genepreds = []
+    for piece_transcripts in (10**6, 3):
+        monkeypatch.setattr(commands, "GENEPRED_PIECE_TRANSCRIPTS", piece_transcripts)
+        run_dir = tmp_path / str(piece_transcripts)
+        run_dir.mkdir()
+        shutil.copy(gtf, run_dir / "test_corrected.gtf")
+        genepreds.append(open(commands.GTF_to_genePred(str(run_dir / "test_corrected.gtf"))).read())
+        assert sorted(os.listdir(run_dir)) == ["logs", "test_corrected.genePred", "test_corrected.gtf"]
+    assert genepreds[0].count("\n") == 40
+    assert genepreds[1] == genepreds[0]

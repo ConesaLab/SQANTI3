@@ -13,6 +13,9 @@ from src.config import utilitiesPath
 
 sys.path.insert(0, utilitiesPath)
 
+# Transcripts of the GTF given to gtfToGenePred at a time (about 300 MB of memory)
+GENEPRED_PIECE_TRANSCRIPTS = 200_000
+
 # Exit code of a run when one of its processes was killed by SIGKILL, which the kernel sends when
 # the job passes its memory limit: that of a shell whose command was killed so (128 + 9), so that
 # a wrapper (Nextflow, SLURM...) can retry the run with more memory
@@ -212,15 +215,42 @@ def run_td2(corrFASTA, orf_input, psauron_thr, threads):
 def GTF_to_genePred(corrGTF):
     """
     Converts a GTF file to a genePred file.
+
+    gtfToGenePred holds the whole GTF in memory (about 1.5 KB per transcript), so the GTF is
+    converted GENEPRED_PIECE_TRANSCRIPTS transcripts at a time, split before a transcript line.
+    gtfToGenePred writes the transcripts in input order, and every transcript of the corrected
+    GTF (written by gffread -T) is a transcript line followed by its exons, so the pieces give
+    the same genePred as the whole file.
     """
     queryFile = os.path.splitext(corrGTF)[0] +".genePred"
     logFile = f"{os.path.dirname(corrGTF)}/logs/GTF_to_genePred.log"
     if os.path.exists(queryFile):
         qc_logger.info(f"{queryFile} already exists. Using it.")
     else:
-        # gtf to genePred
-        cmd = f"{GTF2GENEPRED_PROG} {corrGTF} {queryFile} -genePredExt -allErrors -ignoreGroupsWithoutExons"
-        run_command(cmd,qc_logger,logFile, "GTF to genePred conversion")
+        piece_gtf = f"{queryFile}.piece.gtf"
+        piece_genepred = f"{queryFile}.piece"
+        with open(corrGTF) as gtf, open(f"{queryFile}.tmp", "w") as out:
+            line = gtf.readline()
+            while line:
+                # One piece: up to GENEPRED_PIECE_TRANSCRIPTS transcripts, ending before the
+                # transcript line that starts the next piece
+                n_transcripts = 0
+                with open(piece_gtf, "w") as piece:
+                    while line and not (n_transcripts == GENEPRED_PIECE_TRANSCRIPTS
+                                        and "\ttranscript\t" in line):
+                        n_transcripts += "\ttranscript\t" in line
+                        piece.write(line)
+                        line = gtf.readline()
+                cmd = (f"{GTF2GENEPRED_PROG} {piece_gtf} {piece_genepred} -genePredExt -allErrors "
+                       f"-ignoreGroupsWithoutExons")
+                run_command(cmd,qc_logger,logFile, "GTF to genePred conversion")
+                with open(piece_genepred) as h:
+                    shutil.copyfileobj(h, out)
+        # An empty GTF gives no piece
+        for path in (piece_gtf, piece_genepred):
+            if os.path.exists(path):
+                os.remove(path)
+        os.rename(f"{queryFile}.tmp", queryFile)
     return queryFile
 
 def run_command(cmd,logger,out_file='log/program.log',description="command execution",silent=True, fail_ok=False):
