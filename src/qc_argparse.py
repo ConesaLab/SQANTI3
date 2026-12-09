@@ -76,4 +76,9 @@ def qc_argparse():
     apoa.add_argument("-v", "--version", help="Display program version number.", action='version', version='SQANTI3 '+str(__version__))
     apoa.add_argument('--tusco', choices=['human','mouse'], help='Generate a TUSCO benchmarking report for the given species (human or mouse)', required=False)
 
+    # Not an option: SQANTI-reads sets it to False for the QC of each sample, as it only keeps
+    # the classification, the junctions and the corrected GTF. The QC then writes no corrected
+    # FASTA, sorted BAM or indels table, and its alignment SAM without sequences and qualities
+    ap.set_defaults(alignment_outputs=True)
+
     return ap

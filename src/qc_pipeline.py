@@ -59,7 +59,8 @@ def run(args, genome_dict=None, reference=None):
                         strand_source=args.strand_source, aligned=args.aligned,
                         minimap2_preset=args.minimap2_preset, minimap2_args=args.minimap2_args,
                         minimap2_index=args.minimap2_index,
-                        write_fasta=needs_corrected_fasta(args))
+                        write_fasta=needs_corrected_fasta(args),
+                        alignment_outputs=args.alignment_outputs)
     
     cdsDict = predictORF(args.dir, args.include_ORF, args.orf_input, 
                          corrFASTA, corrORF,args.psauron_threshold, args.cpus)
@@ -78,9 +79,12 @@ def run(args, genome_dict=None, reference=None):
     # indelsJunc: dict of pbid --> list of junctions near indel (in Interval format)
     # indelsTotal: dict of pbid --> total indels count
     if os.path.exists(corrSAM):
-        (indelsJunc, indelsTotal) = calc_indels_from_sam(corrSAM)
+        (indelsJunc, indelsTotal) = calc_indels_from_sam(corrSAM, write_table=args.alignment_outputs)
+        # Without alignment outputs no BAM is written, and nothing else reads the SAM
+        if not args.alignment_outputs:
+            os.remove(corrSAM)
     elif os.path.exists(corrBAM):
-        (indelsJunc, indelsTotal) = calc_indels_from_sam(corrBAM)
+        (indelsJunc, indelsTotal) = calc_indels_from_sam(corrBAM, write_table=args.alignment_outputs)
     else:
         indelsJunc = None
         indelsTotal = None

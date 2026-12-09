@@ -25,17 +25,29 @@ MAX_DIST_FROM_JUNC = 10 # maximum distance from junction in which we label "inde
 CIGAR_TYPE_LIST = ['M', 'I', 'D', 'N', 'S', 'H', 'P', '=', 'X', 'B']
 FIELDS_INDEL = ['isoform', 'indelStart', 'indelEnd', 'nt', 'nearJunction', 'junctionStart', 'junctionEnd', 'indelType']
 
-def calc_indels_from_sam(samFile):
+class _NoTable:
+    """Stands for the DictWriter of the indels table when the table is not written."""
+
+    def writerow(self, row):
+        """Discard one row of the indels table."""
+        pass
+
+
+def calc_indels_from_sam(samFile, write_table=True):
     """
     Given an aligned SAM file, calculate indel statistics.
     :param samFile: aligned SAM file
+    :param write_table: write the indels table <samFile without extension>_indels.txt
     :return: indelsJunc (dict of pbid --> list of junctions near indel), indelsTotal (dict of pbid --> total indels count)
     """
     sam = pysam.AlignmentFile(samFile, "r")
-    out_file = samFile[:samFile.rfind('.')]+"_indels.txt"
-    fhandle = open(out_file, "w")
-    fout = DictWriter(fhandle, fieldnames=FIELDS_INDEL, delimiter='\t')
-    fout.writeheader()
+    fhandle = None
+    fout = _NoTable()
+    if write_table:
+        out_file = samFile[:samFile.rfind('.')]+"_indels.txt"
+        fhandle = open(out_file, "w")
+        fout = DictWriter(fhandle, fieldnames=FIELDS_INDEL, delimiter='\t')
+        fout.writeheader()
 
     indelsJunc = defaultdict(lambda: [])
     indelsTotal = Counter()
@@ -101,7 +113,8 @@ def calc_indels_from_sam(samFile):
                 pos_start = pos_end
 
     sam.close()
-    fhandle.close()
+    if fhandle is not None:
+        fhandle.close()
     return dict(indelsJunc), indelsTotal
 
 

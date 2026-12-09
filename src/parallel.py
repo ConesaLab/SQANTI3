@@ -14,7 +14,7 @@ from multiprocessing.connection import wait
 from src.qc_pipeline import finalize_isoforms, run
 from src.parsers import read_genome, reference_by_chromosome
 from src.helpers import (
-    align_isoforms, use_aligned_isoforms, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, 
+    align_isoforms, alignment_sam_lines, AlignmentGenomeCheck, without_sequence, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, 
     get_supplementary_name, get_unmapped_name, get_corr_bam_name, needs_corrected_fasta, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
 from src.qc_output import cleanup, generate_report, generate_tusco_report
 from src.module_logging import qc_logger
@@ -77,25 +77,37 @@ def split_fasta_input(isoforms, split_root_dir, chunks):
 def split_aligned_input(args, split_root_dir: str, genome_dict: dict | None = None) -> list[tuple[str, str]]:
     """
     Split an aligned BAM/SAM input into at most args.chunks SAM files, one per directory in
-    split_root_dir. The input is written as one SAM and checked against the genome once. Each chunk
-    gets the header and all the records of its isoforms as its own corrected SAM, so the chunk uses
-    it instead of aligning. An isoform goes to the chunk given by a hash of its name: its records
-    (primary, secondary, supplementary) need not be adjacent, as in a BAM sorted by position, and no
-    table of all the names is kept in memory. Chunks that get no records are not run.
+    split_root_dir. The input is read once through samtools and checked against the genome as it is
+    split, without writing it whole first (a SAM of the whole run already in split_root_dir is split
+    instead, as a previous run left it). Each chunk gets the header and all the records of its
+    isoforms as its own corrected SAM, so the chunk uses it instead of aligning. An isoform goes to
+    the chunk given by a hash of its name: its records (primary, secondary, supplementary) need not
+    be adjacent, as in a BAM sorted by position, and no table of all the names is kept in memory.
+    Without args.alignment_outputs the mapped records are written without sequences and qualities.
+    Chunks that get no records are not run.
 
-    :param args: QC arguments (isoforms, output, chunks, cpus, refFasta, strand_source)
+    :param args: QC arguments (isoforms, output, chunks, cpus, refFasta, strand_source, alignment_outputs)
     :param split_root_dir: directory for the chunks
     :param genome_dict: genome read by read_shared_inputs, or None to read the lengths from refFasta
     :return: list of (chunk directory, chunk SAM file)
     :raises ValueError: if the input has no alignment records
+    :raises SystemExit: if the alignment was not made against the reference genome
     """
     if genome_dict is None:
         genome_lengths = {name: len(record) for name, record in read_genome(args.refFasta, args.dir).items()}
     else:
         genome_lengths = {name: len(record) for name, record in genome_dict.items()}
-    # The whole SAM is removed with split_root_dir
+    keep_sequences = getattr(args, 'alignment_outputs', True)
     _, all_sam, _, _, _ = get_corr_filenames(split_root_dir, args.output)
-    use_aligned_isoforms(all_sam, args.cpus, args.isoforms, genome_lengths, args.strand_source)
+    check = None
+    if os.path.exists(all_sam):
+        qc_logger.info(f"Aligned SAM {all_sam} already exists. Using it...")
+        lines = open(all_sam)
+    else:
+        qc_logger.info(f"Using the alignments of {args.isoforms} instead of aligning the isoforms")
+        check = AlignmentGenomeCheck(genome_lengths, args.strand_source)
+        lines = alignment_sam_lines(args.isoforms, args.cpus,
+                                            os.path.join(split_root_dir, "logs", "samtools_view.log"))
 
     chunk_outs = []
     for i in range(args.chunks):
@@ -104,17 +116,24 @@ def split_aligned_input(args, split_root_dir: str, genome_dict: dict | None = No
         chunk_outs.append((chunk_dir, get_corr_filenames(chunk_dir, args.output)[1]))
     n_records = [0] * args.chunks
     split_sams = [open(chunk_sam, 'w') for _, chunk_sam in chunk_outs]
-    with open(all_sam) as h:
-        for line in h:
-            if line.startswith('@'):
-                for f in split_sams:
-                    f.write(line)
-            else:
-                i = zlib.crc32(line.split('\t', 1)[0].encode()) % args.chunks
-                split_sams[i].write(line)
-                n_records[i] += 1
+    for line in lines:
+        if check is not None:
+            check.add(line)
+        if not keep_sequences:
+            line = without_sequence(line)
+        if line.startswith('@'):
+            for f in split_sams:
+                f.write(line)
+        else:
+            i = zlib.crc32(line.split('\t', 1)[0].encode()) % args.chunks
+            split_sams[i].write(line)
+            n_records[i] += 1
     for f in split_sams:
         f.close()
+    if check is None:
+        lines.close()
+    else:
+        check.finish([chunk_sam for _, chunk_sam in chunk_outs], args.isoforms)
 
     split_outs = [out for out, n in zip(chunk_outs, n_records) if n > 0]
     if not split_outs:
@@ -446,20 +465,22 @@ def combine_alignment_outputs(args, split_dirs):
     Combine the outputs of the alignment step of each chunk (only produced with FASTA/FASTQ or BAM/SAM input):
     corrected alignments (as a sorted, indexed BAM), indels table, supplementary alignments report and
     unmapped isoforms list. Without this, they are lost when the split directories are removed.
+    Without args.alignment_outputs the chunks keep no alignments or indels table, so only the
+    reports are combined.
     """
     _, corrSAM, _, _, _ = get_corr_filenames(args.dir, args.output)
     split_sams = [get_corr_filenames(d, args.output)[1] for d in split_dirs]
-    if not all(os.path.exists(sam) for sam in split_sams):
-        qc_logger.warning("Not all chunks have an alignment SAM file. The corrected SAM will not be combined.")
-        return
+    if args.alignment_outputs:
+        if not all(os.path.exists(sam) for sam in split_sams):
+            qc_logger.warning("Not all chunks have an alignment SAM file. The corrected SAM will not be combined.")
+            return
+        concat_sams(split_sams, corrSAM)
 
-    concat_sams(split_sams, corrSAM)
-
-    def indels_name(sam):
-        # Same naming as calc_indels_from_sam: <corrected SAM without extension>_indels.txt
-        return os.path.splitext(sam)[0] + "_indels.txt"
-    concat_tables([indels_name(sam) for sam in split_sams], indels_name(corrSAM))
-    sort_and_index_alignment(corrSAM, get_corr_bam_name(args.dir, args.output), args.cpus)
+        def indels_name(sam):
+            # Same naming as calc_indels_from_sam: <corrected SAM without extension>_indels.txt
+            return os.path.splitext(sam)[0] + "_indels.txt"
+        concat_tables([indels_name(sam) for sam in split_sams], indels_name(corrSAM))
+        sort_and_index_alignment(corrSAM, get_corr_bam_name(args.dir, args.output), args.cpus)
 
     # Same warnings as a run without chunks, now with the final paths (the chunks only log a debug line)
     supplementary_file = get_supplementary_name(args.dir, args.output)
@@ -503,18 +524,23 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
         _gtf, _, _fasta, _orf , _ = get_corr_filenames(split_d,args.output)
         _, _junc = get_class_junc_filenames(split_d,args.output)
         _info = get_pickle_filename(split_d,args.output)
+        # The files of the chunks are copied a block at a time, not read whole into memory, and
+        # removed once copied, so that the disk does not hold two copies of them
         if args.include_ORF:
-            with open(_orf) as h: f_faa.write(h.read())
-        with open(_gtf) as h: f_gtf.write(h.read())
+            with open(_orf) as h: shutil.copyfileobj(h, f_faa)
+        with open(_gtf) as h: shutil.copyfileobj(h, f_gtf)
+        os.remove(_gtf)
         if write_fasta:
-            with open(_fasta) as h: f_fasta.write(h.read())
+            with open(_fasta) as h: shutil.copyfileobj(h, f_fasta)
+            os.remove(_fasta)
         if not args.classification_only:
             with open(f"{_junc}_tmp") as h:
                 if i == 0:
                     f_junc_temp.write(h.readline())
                 else:
                     h.readline()
-                f_junc_temp.write(h.read())
+                shutil.copyfileobj(h, f_junc_temp)
+            os.remove(f"{_junc}_tmp")
 
         if args.isoform_hits:
             _iso_hits = f"{get_isoform_hits_name(split_d, args.output)}_tmp"

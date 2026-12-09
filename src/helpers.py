@@ -3,10 +3,11 @@ import re
 import sys
 import gzip
 import itertools
+import subprocess
 
 
 from collections import defaultdict
-from typing import Dict, Optional
+from typing import Dict, Iterator, Optional
 from Bio import SeqIO #type: ignore
 from Bio.SeqIO.FastaIO import SimpleFastaParser #type: ignore
 from Bio.SeqIO.QualityIO import FastqGeneralIterator #type: ignore
@@ -19,6 +20,9 @@ from src.config import seqid_rex1, seqid_rex2, seqid_fusion
 from src.commands import get_aligner_command, GFFREAD_PROG, SAMTOOLS_PROG, run_command, run_td2
 from src.parsers import parse_TD2, parse_corrORF
 from src.module_logging import qc_logger
+
+# Bytes read at a time from the SAM text that samtools writes to a pipe
+SAM_PIPE_BUFFER = 1 << 20
 
 ### Environment manipulation functions ###
 def clean_isoform_id(seqid):
@@ -367,75 +371,156 @@ def align_isoforms(outdir, corrSAM, cpus, genome, isoforms, aligner_choice,
         run_command(cmd,qc_logger, logFile,description="aligning reads")
     return isoforms
 
+def alignment_sam_lines(alignment: str, cpus: int, log_file: str) -> Iterator[str]:
+    """
+    Yield the lines of a BAM/SAM file as SAM text, header first, as samtools view -h writes them,
+    without writing them to disk.
+
+    :param alignment: BAM or SAM file
+    :param cpus: threads for samtools
+    :param log_file: file for the messages of samtools
+    :raises SystemExit: if samtools fails
+    """
+    os.makedirs(os.path.dirname(log_file), exist_ok=True)
+    with open(log_file, 'w') as log:
+        process = subprocess.Popen([SAMTOOLS_PROG, 'view', '-h', '-@', str(cpus), alignment],
+                                   stdout=subprocess.PIPE, stderr=log, text=True,
+                                   bufsize=SAM_PIPE_BUFFER)
+        yield from process.stdout
+        process.stdout.close()
+        status = process.wait()
+    if status != 0:
+        qc_logger.error(f"samtools could not read {alignment} (exit code {status}). See {log_file}")
+        sys.exit(1)
+
+def without_sequence(line: str) -> str:
+    """
+    SAM line with '*' as the sequence and the base qualities of a mapped record. Header lines
+    and unmapped records are returned as they are: the length of an unmapped read is reported.
+
+    :param line: SAM line, with its newline
+    :return: the line, without the sequence and qualities of a mapped record
+    """
+    result = line
+    if not line.startswith('@'):
+        fields = line.split('\t', 11)
+        if len(fields) >= 11 and not int(fields[1]) & 4:
+            fields[9] = '*'
+            fields[10] = '*' if len(fields) > 11 else '*\n'
+            result = '\t'.join(fields)
+
+    return result
+
+class AlignmentGenomeCheck:
+    """
+    Check, one SAM line at a time, that an alignment was made against the reference genome: the
+    reference sequences of the SAM header (@SQ) that are also in the genome must have the same
+    length, and every aligned record must be on a sequence of the genome. Header sequences without
+    alignments may be missing from the genome (e.g. alternative contigs of a full assembly against
+    a primary assembly). With strand_source "tag", warn once if no spliced alignment has a strand
+    tag (ts or XS).
+    """
+
+    def __init__(self, genome_lengths: dict[str, int], strand_source: str):
+        """
+        :param genome_lengths: length of each sequence of the reference genome, by name
+        :param strand_source: "tag" or "flag"
+        """
+        self.genome_lengths = genome_lengths
+        self.strand_source = strand_source
+        self.wrong_length = []
+        self.missing = set()
+        self.spliced = False
+        self.strand_tag = False
+
+    def add(self, line: str) -> None:
+        """
+        Check one SAM line.
+
+        :param line: header line or alignment record
+        """
+        if line.startswith('@SQ'):
+            fields = dict(field.split(':', 1) for field in line.rstrip('\n').split('\t')[1:] if ':' in field)
+            name = fields.get('SN')
+            if name in self.genome_lengths and int(fields.get('LN', -1)) != self.genome_lengths[name]:
+                self.wrong_length.append(f"{name} ({fields.get('LN')} in the alignment, "
+                                         f"{self.genome_lengths[name]} in the genome)")
+        elif not line.startswith('@'):
+            raw = line.split('\t', 6)
+            if raw[2] != '*' and raw[2] not in self.genome_lengths:
+                self.missing.add(raw[2])
+            if 'N' in raw[5]:
+                self.spliced = True
+                self.strand_tag = self.strand_tag or '\tts:A:' in line or '\tXS:A:' in line
+
+    def finish(self, sam_files: list[str], description: str) -> None:
+        """
+        Abort if the alignment does not match the genome, after removing the SAM files written from
+        it, so that a new run does not use them. Otherwise warn if it has no strand tags.
+
+        :param sam_files: SAM files written from the alignment
+        :param description: name of the alignment in the warning
+        :raises SystemExit: if the alignment does not match the genome
+        """
+        if self.wrong_length or self.missing:
+            for sam_file in sam_files:
+                if os.path.exists(sam_file):
+                    os.remove(sam_file)
+            if self.wrong_length:
+                qc_logger.error(f"{len(self.wrong_length)} sequences have another length in --refFasta than "
+                                f"in the alignment header: {', '.join(self.wrong_length[:10])}")
+            if self.missing:
+                qc_logger.error(f"Isoforms are aligned to {len(self.missing)} sequences missing from --refFasta: "
+                                f"{', '.join(sorted(self.missing)[:10])}")
+            qc_logger.error("The input alignment must be made against the genome given with --refFasta. Abort!")
+            sys.exit(1)
+        if self.strand_source == "tag" and self.spliced and not self.strand_tag:
+            qc_logger.warning(f"No spliced alignment in {description} has a strand tag (ts or XS), so the "
+                              f"strand of every isoform comes from the SAM flag. With minimap2, align with "
+                              f"-ax splice (which writes ts) to orient the reads by their splice sites.")
+
 def use_aligned_isoforms(corrSAM: str, cpus: int, alignment: str, genome_lengths: dict[str, int],
-                         strand_source: str = "tag") -> None:
+                         strand_source: str = "tag", keep_sequences: bool = True) -> None:
     """
     Write the isoforms already aligned to the genome (input BAM/SAM) as corrSAM, in place of aligning
-    them, unless corrSAM already exists. The read names are kept as they are in the alignment.
+    them, unless corrSAM already exists. The read names are kept as they are in the alignment. The
+    alignment is checked against the genome as it is written (see AlignmentGenomeCheck).
 
     :param corrSAM: SAM file to write
     :param cpus: threads for samtools
     :param alignment: input BAM or SAM file
     :param genome_lengths: length of each sequence of the reference genome, by name
     :param strand_source: "tag" or "flag", only used to warn when the alignment has no strand tags
-    :raises SystemExit: if the alignment was not made against the reference genome (see check_alignment_genome)
+    :param keep_sequences: keep the sequence and qualities of the mapped records. Nothing that
+        reads corrSAM uses them, only the BAM of the alignments written from it
+    :raises SystemExit: if the alignment was not made against the reference genome
     """
     if os.path.exists(corrSAM):
         qc_logger.info(f"Aligned SAM {corrSAM} already exists. Using it...")
     else:
         qc_logger.info(f"Using the alignments of {alignment} instead of aligning the isoforms")
-        logFile = f"{os.path.dirname(corrSAM)}/logs/samtools_view.log"
-        cmd = f"{SAMTOOLS_PROG} view -h -@ {cpus} -o {corrSAM} {alignment}"
-        run_command(cmd, qc_logger, logFile, description="writing the input alignments as SAM")
-        check_alignment_genome(corrSAM, genome_lengths, strand_source)
+        check = AlignmentGenomeCheck(genome_lengths, strand_source)
+        log_file = f"{os.path.dirname(corrSAM)}/logs/samtools_view.log"
+        with open(corrSAM, 'w') as out:
+            for line in alignment_sam_lines(alignment, cpus, log_file):
+                check.add(line)
+                out.write(line if keep_sequences else without_sequence(line))
+        check.finish([corrSAM], corrSAM)
 
 def check_alignment_genome(sam_file: str, genome_lengths: dict[str, int], strand_source: str) -> None:
     """
-    Check that an input alignment was made against the reference genome: the reference sequences of
-    the SAM header (@SQ) that are also in the genome must have the same length, and every aligned
-    record must be on a sequence of the genome. Header sequences without alignments may be missing
-    from the genome (e.g. alternative contigs of a full assembly against a primary assembly).
-    With strand_source "tag", warn once if no spliced alignment has a strand tag (ts or XS).
+    Check that a SAM file was made against the reference genome (see AlignmentGenomeCheck).
 
     :param sam_file: SAM file with header. It is removed if the check fails, so a new run does not use it
     :param genome_lengths: length of each sequence of the reference genome, by name
     :param strand_source: "tag" or "flag"
     :raises SystemExit: if the alignment does not match the genome
     """
-    wrong_length = []
-    missing = set()
-    spliced = False
-    strand_tag = False
+    check = AlignmentGenomeCheck(genome_lengths, strand_source)
     with open(sam_file) as f:
         for line in f:
-            if line.startswith('@SQ'):
-                fields = dict(field.split(':', 1) for field in line.rstrip('\n').split('\t')[1:] if ':' in field)
-                name = fields.get('SN')
-                if name in genome_lengths and int(fields.get('LN', -1)) != genome_lengths[name]:
-                    wrong_length.append(f"{name} ({fields.get('LN')} in the alignment, "
-                                        f"{genome_lengths[name]} in the genome)")
-            elif not line.startswith('@'):
-                raw = line.split('\t', 6)
-                if raw[2] != '*' and raw[2] not in genome_lengths:
-                    missing.add(raw[2])
-                if 'N' in raw[5]:
-                    spliced = True
-                    strand_tag = strand_tag or '\tts:A:' in line or '\tXS:A:' in line
-
-    if wrong_length or missing:
-        os.remove(sam_file)
-        if wrong_length:
-            qc_logger.error(f"{len(wrong_length)} sequences have another length in --refFasta than in the "
-                            f"alignment header: {', '.join(wrong_length[:10])}")
-        if missing:
-            qc_logger.error(f"Isoforms are aligned to {len(missing)} sequences missing from --refFasta: "
-                            f"{', '.join(sorted(missing)[:10])}")
-        qc_logger.error("The input alignment must be made against the genome given with --refFasta. Abort!")
-        sys.exit(1)
-    if strand_source == "tag" and spliced and not strand_tag:
-        qc_logger.warning(f"No spliced alignment in {sam_file} has a strand tag (ts or XS), so the strand "
-                          f"of every isoform comes from the SAM flag. With minimap2, align with -ax splice "
-                          f"(which writes ts) to orient the reads by their splice sites.")
+            check.add(line)
+    check.finish([sam_file], sam_file)
 
 def sequence_correction(
     outdir: str,
@@ -455,7 +540,8 @@ def sequence_correction(
     minimap2_preset: str = "splice",
     minimap2_args: str = "",
     minimap2_index: Optional[str] = None,
-    write_fasta: bool = True
+    write_fasta: bool = True,
+    alignment_outputs: bool = True
     ) -> None:
     """
     Use the reference genome to correct the sequences (unless a pre-corrected GTF is given)
@@ -465,6 +551,9 @@ def sequence_correction(
     minimap2_preset, minimap2_args, minimap2_index: minimap2 options (--minimap2_preset,
     --minimap2_args, --minimap2_index)
     write_fasta: with a GTF as input, write the corrected FASTA (needs_corrected_fasta)
+    alignment_outputs: False when only the classification, the junctions and the corrected GTF are
+    kept (SQANTI-reads): the aligned input is written to corrSAM without sequences and qualities, and
+    the alignments give no corrected FASTA unless write_fasta asks for it
     """
     qc_logger.info("**** Correcting sequences")
     corrGTF, corrSAM, corrFASTA, _ , _ = get_corr_filenames(outdir, output)
@@ -479,7 +568,8 @@ def sequence_correction(
         if fasta or aligned:
             if aligned:
                 genome_lengths = {name: len(record) for name, record in genome_dict.items()}
-                use_aligned_isoforms(corrSAM, n_cpu, isoforms, genome_lengths, strand_source)
+                use_aligned_isoforms(corrSAM, n_cpu, isoforms, genome_lengths, strand_source,
+                                     keep_sequences=alignment_outputs)
             else:
                 isoforms = align_isoforms(outdir, corrSAM, n_cpu, genome, isoforms, aligner_choice,
                                           gmap_index, annotation, minimap2_preset, minimap2_args,
@@ -502,8 +592,9 @@ def sequence_correction(
                 os.remove(isoforms)
 
             # error correct the genome (input: corrSAM, output: corrFASTA)
-            err_correct(genome, corrSAM, corrFASTA, genome_dict=genome_dict, strand_source=strand_source)
-            qc_logger.debug(f"The corrected fasta file has been written to: {corrFASTA}")
+            if write_fasta or alignment_outputs:
+                err_correct(genome, corrSAM, corrFASTA, genome_dict=genome_dict, strand_source=strand_source)
+                qc_logger.debug(f"The corrected fasta file has been written to: {corrFASTA}")
             # convert SAM to GFF --> GTF
             n_skipped = convert_sam_to_gff3(corrSAM, f'{corrGTF}.tmp', source=os.path.basename(genome).split('.')[0],
                                             cpus=n_cpu, strand_source=strand_source)  # convert SAM to GFF3
@@ -534,12 +625,15 @@ def needs_corrected_fasta(args) -> bool:
     Whether the run writes the corrected FASTA. With --classification_only it is only written
     when Kallisto quantifies the short reads against it (--short_reads without --expression);
     a FASTA/FASTQ or BAM/SAM input always gives it, as the alignment is corrected with it.
+    Without alignment_outputs (the QC of a sample in SQANTI-reads) it is never written.
 
     :param args: QC arguments
     :return: True if the corrected FASTA is written
     """
     result = (not args.classification_only
               or (args.short_reads is not None and args.expression is None))
+    # SQANTI-reads keeps no corrected FASTA (alignment_outputs, set by qc_argparse)
+    result = result and getattr(args, 'alignment_outputs', True)
 
     return result
 
