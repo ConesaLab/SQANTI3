@@ -12,9 +12,10 @@ from scipy.sparse.csgraph import connected_components
 
 from src.reads_argparse import reads_argparser
 from src.module_logging import reads_logger, update_logger
-from src.commands import minimap2_index_command, split_minimap2_args
+from src.commands import KILLED_EXIT_CODE, minimap2_index_command, split_minimap2_args
 from src.helpers import has_reference_sequences
-from src.parallel import available_cpu_count, chunk_cpu_plan, read_shared_inputs, run_workers
+from src.parallel import (WorkerKilledError, available_cpu_count, chunk_cpu_plan, read_shared_inputs,
+                          run_workers)
 import logging
 
 __author__  = "carolina.monzo@csic.es"
@@ -175,7 +176,13 @@ def _run_qc_in_process(cmd, genome_dict, reference, keep_intermediates):
     # The QC writes no corrected FASTA, sorted BAM or indels table that would be removed below,
     # and keeps its copy of the alignments without sequences
     qc_args.alignment_outputs = keep_intermediates
-    run_qc(qc_args, genome_dict, reference)
+    # A chunk killed for lack of memory ends this sample as a killed process would, so that
+    # SQANTI-reads tells it from other errors
+    try:
+        run_qc(qc_args, genome_dict, reference)
+    except WorkerKilledError as error:
+        reads_logger.error(str(error))
+        sys.exit(KILLED_EXIT_CODE)
     # After the QC, SQANTI-reads only reads the classification and the corrected GTF (UJC
     # step) and the junctions (tables and report) of the sample
     if not keep_intermediates:
@@ -759,8 +766,13 @@ def main():
     # Update args to point to the new design file for downstream tools
     args.inDESIGN = new_design_path
 
-    # Check method and run SQANTI3
-    get_method_runSQANTI3(args, df)
+    # Check method and run SQANTI3. A sample killed for lack of memory gives the exit code of a
+    # killed process, so that a wrapper can retry with more memory
+    try:
+        get_method_runSQANTI3(args, df)
+    except WorkerKilledError as error:
+        reads_logger.error(f"{error} Exiting with code {KILLED_EXIT_CODE}")
+        sys.exit(KILLED_EXIT_CODE)
 
     # Make UJC and hash
     if not args.SKIPHASH:
