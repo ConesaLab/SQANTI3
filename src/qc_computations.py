@@ -1,6 +1,8 @@
 import os
+import shutil
 from collections import defaultdict
 from csv import DictWriter
+from multiprocessing import Pool, get_start_method
 
 from src.utilities.rt_switching import FIELDS_RTS, rts
 from src.parsers import expression_parser, parse_counts, read_counts_design, read_genome
@@ -52,8 +54,68 @@ def junction_ranges_by_chromosome(junctions_file: str) -> dict[str, list[tuple[i
     return result
 
 
+# What _rts_of_chromosome reads besides its arguments: set by process_rts_by_chromosome before
+# the workers are forked, so they share the genome instead of receiving it with every chromosome
+_RTS_STATE = {}
+
+
+def _rts_of_chromosome(task: tuple[str, list[tuple[int, int, int]]]) -> tuple[dict, list]:
+    """
+    RT-switching of the junctions of one chromosome, in a folder of its own.
+
+    Copies the rows of the chromosome to a block table in work_dir, runs rts() on it (which
+    writes its results in work_dir/RTS) and removes work_dir.
+
+    :param task: (work_dir, ranges): a folder that does not exist yet, and the rows of the
+                 chromosome as (table, start, end) byte ranges of the junction tables
+    :return: (RTS_info of the chromosome, its result rows as (where the junction is first
+             found as (table, byte offset), row), in the order rts() wrote them)
+    """
+    work_dir, ranges = task
+    state = _RTS_STATE
+    junction_cols = state['junction_cols']
+    os.makedirs(work_dir, exist_ok=True)
+    block_file = os.path.join(work_dir, "rts_block")
+    # Where each junction is first found, as (table, byte offset): the row under which
+    # rts() reports it
+    first_row = {}
+    sources = [open(path, 'rb') for path in state['junction_files']]
+    try:
+        with open(block_file, 'wb') as block:
+            block.write(state['header'])
+            for i, start, end in ranges:
+                sources[i].seek(start)
+                rows = sources[i].read(end - start)
+                block.write(rows)
+                if not state['in_order']:
+                    position = start
+                    for row in rows.splitlines(keepends=True):
+                        fields = row.rstrip(b'\r\n').split(b'\t')
+                        key = (fields[junction_cols[0]], fields[junction_cols[1]],
+                               int(fields[junction_cols[2]]), int(fields[junction_cols[3]]))
+                        first_row.setdefault(key, (i, position))
+                        position += len(row)
+    finally:
+        for source in sources:
+            source.close()
+    rts_info = rts([block_file, state['genome'], "-a"], state['genome_dict'])
+    rts_rows = []
+    with open(os.path.join(work_dir, "RTS", "sj.rts.results.tsv"), 'rb') as results:
+        results.readline()
+        for row in results:
+            fields = row.split(b'\t')
+            key = (None if state['in_order']
+                   else (fields[2], fields[3], int(fields[4]), int(fields[5])))
+            rts_rows.append((first_row.get(key, (0, 0)), row))
+    shutil.rmtree(work_dir)
+    result = (rts_info, rts_rows)
+
+    return result
+
+
 def process_rts_by_chromosome(outputJuncPath: str, genome: str, genome_dict=None, junction_ranges=None,
-                              extension: str = "_tmp") -> dict[str, list[str]]:
+                              extension: str = "_tmp", junction_files=None,
+                              n_workers: int = 1) -> dict[str, list[str]]:
     """
     RT-switching of every junction, as process_rts finds it, one chromosome at a time: only the
     junctions of one chromosome are in memory. A junction is the same only on its chromosome,
@@ -65,52 +127,59 @@ def process_rts_by_chromosome(outputJuncPath: str, genome: str, genome_dict=None
     :param genome: reference genome FASTA
     :param genome_dict: genome already read, or None to read it
     :param junction_ranges: chromosome -> byte ranges of its rows in the table (as made by
-                            junction_ranges_by_chromosome), or None to find them
+                            junction_ranges_by_chromosome), or None to find them; only
+                            for a single table
     :param extension: extension of the junction table to read
+    :param junction_files: junction tables read as one table, in order (the tables of the
+                           chunks, with the same header), or None for outputJuncPath +
+                           extension
+    :param n_workers: number of chromosomes done at the same time, in forked processes (one
+                      when the start method is not fork)
     :return: RTS_info, dict of isoform -> list of its RT-switching junction numbers
     """
     if genome_dict is None:
         genome_dict = read_genome(genome, os.path.dirname(outputJuncPath) or '.')
-    junctions_file = outputJuncPath + extension
-    if junction_ranges is None:
-        junction_ranges = junction_ranges_by_chromosome(junctions_file)
+    if junction_files is None:
+        junction_files = [outputJuncPath + extension]
+    if junction_ranges is None or len(junction_files) > 1:
+        file_ranges = [junction_ranges_by_chromosome(path) for path in junction_files]
+    else:
+        file_ranges = [junction_ranges]
+    # Ranges of each chromosome as (table, start, end), in the order of the tables read one
+    # after the other; chromosomes in order of first appearance
+    chrom_ranges = {}
+    for i, ranges in enumerate(file_ranges):
+        for chrom, chrom_runs in ranges.items():
+            chrom_ranges.setdefault(chrom, []).extend((i, start, end) for start, end in chrom_runs)
     # Rows come back in file order when every chromosome is one run of rows
-    in_order = all(len(ranges) == 1 for ranges in junction_ranges.values())
-    block_file = outputJuncPath + "_rts_block"
-    results_file = os.path.join(os.path.dirname(os.path.abspath(block_file)), "RTS", "sj.rts.results.tsv")
+    in_order = all(len(ranges) == 1 for ranges in chrom_ranges.values())
+    results_file = os.path.join(os.path.dirname(os.path.abspath(outputJuncPath)), "RTS",
+                                "sj.rts.results.tsv")
     RTS_info = {}
     rts_rows = []
-    with open(junctions_file, 'rb') as source:
+    with open(junction_files[0], 'rb') as source:
         header = source.readline()
-        columns = header.rstrip(b'\r\n').split(b'\t')
-        junction_cols = [columns.index(name) for name in
-                         (b'chrom', b'strand', b'genomic_start_coord', b'genomic_end_coord')]
-        for chrom, ranges in junction_ranges.items():
-            # Where each junction is first found: the row under which rts() reports it
-            first_row = {}
-            with open(block_file, 'wb') as block:
-                block.write(header)
-                for start, end in ranges:
-                    source.seek(start)
-                    rows = source.read(end - start)
-                    block.write(rows)
-                    if not in_order:
-                        position = start
-                        for row in rows.splitlines(keepends=True):
-                            fields = row.rstrip(b'\r\n').split(b'\t')
-                            key = (fields[junction_cols[0]], fields[junction_cols[1]],
-                                   int(fields[junction_cols[2]]), int(fields[junction_cols[3]]))
-                            first_row.setdefault(key, position)
-                            position += len(row)
-            RTS_info.update(rts([block_file, genome, "-a"], genome_dict))
-            with open(results_file, 'rb') as results:
-                results.readline()
-                for row in results:
-                    fields = row.split(b'\t')
-                    key = (fields[2], fields[3], int(fields[4]), int(fields[5])) if not in_order else None
-                    rts_rows.append((first_row.get(key, 0), len(rts_rows), row))
-    if os.path.exists(block_file):
-        os.remove(block_file)
+    columns = header.rstrip(b'\r\n').split(b'\t')
+    _RTS_STATE.update(
+        junction_files=junction_files, header=header, in_order=in_order, genome=genome,
+        genome_dict=genome_dict,
+        junction_cols=[columns.index(name) for name in
+                       (b'chrom', b'strand', b'genomic_start_coord', b'genomic_end_coord')])
+    # Each chromosome in a folder of its own, so they can run at the same time; the results
+    # are taken in chromosome order, as when they ran one after the other
+    tasks = [(f"{outputJuncPath}_rts_{k}", ranges)
+             for k, ranges in enumerate(chrom_ranges.values())]
+    if n_workers > 1 and len(tasks) > 1 and get_start_method() == 'fork':
+        with Pool(min(n_workers, len(tasks))) as pool:
+            chromosome_results = list(pool.imap(_rts_of_chromosome, tasks))
+    else:
+        chromosome_results = [_rts_of_chromosome(task) for task in tasks]
+    _RTS_STATE.clear()
+    for chrom_info, chrom_rows in chromosome_results:
+        RTS_info.update(chrom_info)
+        # Arrival number of each row over all the chromosomes, taken before the list grows
+        n_before = len(rts_rows)
+        rts_rows.extend((first, n_before + k, row) for k, (first, row) in enumerate(chrom_rows))
     # The rows of one junction keep their order, so sorting by first row and arrival restores
     # the order of the whole-file run
     rts_rows.sort(key=lambda item: item[:2])

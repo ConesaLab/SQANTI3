@@ -124,14 +124,19 @@ def test_rts_by_chromosome_matches_the_whole_file(junctions_file, genome, genome
     genome_two['chrZ'] = genome_dict[rows[0].split('\t')[chrom_col]]
     for name, content in layouts.items():
         results = {}
-        for mode in ("whole", "by_chrom"):
+        for mode in ("whole", "by_chrom", "parallel"):
             folder = tmp_path / name / mode
             folder.mkdir(parents=True)
             (folder / "j_tmp").write_text(header + ''.join(content), newline='')
             if mode == "whole":
                 _, info = process_rts({}, str(folder / "j"), genome, genome_two)
             else:
-                info = process_rts_by_chromosome(str(folder / "j"), genome, genome_two)
+                # Two forked workers take the chromosomes at the same time
+                info = process_rts_by_chromosome(str(folder / "j"), genome, genome_two,
+                                                 n_workers=2 if mode == "parallel" else 1)
             results[mode] = (info, (folder / "RTS" / "sj.rts.results.tsv").read_bytes())
+            # Only the results are left: no block table or folder of a chromosome
+            assert sorted(os.listdir(folder)) == ["RTS", "j_tmp"]
         assert results["whole"][0], "the test data must have RT-switching junctions"
         assert results["by_chrom"] == results["whole"]
+        assert results["parallel"] == results["whole"]

@@ -3,6 +3,7 @@ from collections import defaultdict
 from csv import DictReader, DictWriter, reader, writer
 import os, sys
 import pickle
+from itertools import chain
 
 from bx.intervals import Interval
 
@@ -47,27 +48,59 @@ def write_classification_output(isoforms_info, outputClassPath):
         for iso_key in isoforms_info.keys():
             fout_class.writerow(isoforms_info[iso_key].as_dict())
 
-def write_junction_output(outputJuncPath, RTS_info, fields_junc_cur):
+def write_junction_output(outputJuncPath, RTS_info, fields_junc_cur, junction_files=None,
+                          remove_tables=False):
     """
     fields_junc_cur is the header of the _tmp file in both callers, so each
     junction is read and written as a list, in the same column order, instead
     of building a dict for it. Empty lines are skipped and short rows padded,
     as DictReader and DictWriter did.
+
+    The tables in junction_files (default: the _tmp file) are written one after the other,
+    each without its header, as one table. With remove_tables, each one is removed as soon
+    as it is written, so that the disk does not hold the junctions twice.
+
+    A line without quotes is split on tabs and written joined by tabs, which is what the
+    csv reader and writer do with it, without their cost per field; from the first line
+    with a quote on, the rest of that table goes through the csv reader.
     """
-    with open(outputJuncPath, 'w') as h, open(outputJuncPath+"_tmp") as tmp:
+    if junction_files is None:
+        junction_files = [outputJuncPath + "_tmp"]
+    with open(outputJuncPath, 'w') as h:
         fout_junc = writer(h, delimiter='\t')
         fout_junc.writerow(fields_junc_cur)
-        rows = reader(tmp, delimiter='\t')
-        column = {field: i for i, field in enumerate(next(rows, fields_junc_cur))}
-        isoform_col = column['isoform']
-        number_col = column['junction_number']
-        rts_col = column['RTS_junction']
-        for r in rows:
-            if r:
-                r += [''] * (len(column) - len(r))
-                # RTS_info only holds isoforms with at least one RT-switching junction
-                r[rts_col] = 'TRUE' if r[number_col] in RTS_info.get(r[isoform_col], ()) else 'FALSE'
-                fout_junc.writerow(r)
+        column = None
+        for path in junction_files:
+            with open(path) as tmp:
+                header = next(reader([tmp.readline()], delimiter='\t'), None)
+                if column is None:
+                    column = {field: i for i, field in enumerate(header or fields_junc_cur)}
+                    isoform_col = column['isoform']
+                    number_col = column['junction_number']
+                    rts_col = column['RTS_junction']
+                    n_cols = len(column)
+                quoted = None
+                for line in tmp:
+                    if '"' in line:
+                        quoted = line
+                        break
+                    r = line.rstrip('\n').split('\t') if line != '\n' else []
+                    if r:
+                        r += [''] * (n_cols - len(r))
+                        # RTS_info only holds isoforms with at least one RT-switching junction
+                        r[rts_col] = 'TRUE' if r[number_col] in RTS_info.get(r[isoform_col], ()) else 'FALSE'
+                        if len(r) > 1:
+                            h.write('\t'.join(r) + '\r\n')
+                        else:
+                            fout_junc.writerow(r)
+                if quoted is not None:
+                    for r in reader(chain([quoted], tmp), delimiter='\t'):
+                        if r:
+                            r += [''] * (n_cols - len(r))
+                            r[rts_col] = 'TRUE' if r[number_col] in RTS_info.get(r[isoform_col], ()) else 'FALSE'
+                            fout_junc.writerow(r)
+            if remove_tables:
+                os.remove(path)
 
 def write_isoform_hits(outdir,prefix, isoforms_info):
     fields_hits = ['Isoform', 'Isoform_length', 'Isoform_exon_number', 'Hit', 'Hit_length', 'Hit_exon_number', 'Match', 'Diff_to_TSS', 'Diff_to_TTS', 'Matching_type']
@@ -287,7 +320,7 @@ class JunctionRows(list):
 
 
 def write_junction_info(trec, junctions_by_chr, accepted_canonical_sites, indelInfo, genome_dict,
-                        fout, covInf=None, covNames=None, phyloP_reader=None):
+                        fout, covInf=None, covNames=None, phyloP_reader=None, site_cache=None):
     """
     :param trec: query isoform genePredRecord
     :param junctions_by_chr: dict of chr -> {'donors': <sorted list of donors>, 'acceptors': <sorted list of acceptors>, 'da_pairs': <sorted list of junctions>}
@@ -298,40 +331,51 @@ def write_junction_info(trec, junctions_by_chr, accepted_canonical_sites, indelI
     :param covInf: (optional) junction coverage information, dict of (chrom,strand) -> (0-based start,1-based end) -> dict of {sample -> (unique, multi) read count}
     :param covNames: (optional) list of sample names for the junction coverage information
     :param phyloP_reader: (optional) dict of (chrom,0-based coord) --> phyloP score
+    :param site_cache: (optional) dict shared by the calls of one chromosome, filled with
+                       (chrom, strand, start, end) -> (junction category, distances to the
+                       closest reference sites, splice site) of each junction seen
 
     Write a record for each junction in query isoform
     """
     # go through each trec junction
     for junction_index, (d, a) in enumerate(trec.junctions):
-        # NOTE: donor just means the start, not adjusted for strand
-        # Check if the chromosome of the transcript has any annotation by the reference
-        # create a list in case there are chromosomes present in the input but not in the annotation dictionary junctions_by_chr
-        missing_chr=[]
-        junction_cat = "novel"
-        if (trec.chrom in junctions_by_chr) and (trec.chrom not in missing_chr):
-
-            # da_pairs is a sorted list: a binary search instead of a scan of
-            # every reference junction of the chromosome and strand
-            da_pairs = junctions_by_chr[trec.chrom]['da_pairs'][trec.strand]
-            i = bisect.bisect_left(da_pairs, (d,a))
-            if i < len(da_pairs) and da_pairs[i] == (d,a):
-                junction_cat = "known"
-                min_diff_s = min_diff_e = 0
-            else:
-                # Find the closest junction start site
-                min_diff_s = -find_closest_in_list(junctions_by_chr[trec.chrom]['donors'], d)
-                # find the closest junction end site
-                min_diff_e = find_closest_in_list(junctions_by_chr[trec.chrom]['acceptors'], a)
-            
+        # The values that depend only on the junction, not on the query, are worked out
+        # once per junction: on millions of reads each junction is found in many queries
+        site_key = (trec.chrom, trec.strand, d, a)
+        if site_cache is not None and site_key in site_cache:
+            junction_cat, min_diff_s, min_diff_e, splice_site = site_cache[site_key]
         else:
-            # if there is no record in the reference of junctions in this chromosome, minimum distances will be NA
-            # add also new chromosome to the junctions_by_chr with one dummy SJ d=1, a=2
-            if trec.chrom not in missing_chr:
-                missing_chr.append(trec.chrom)
-            min_diff_s = float("NaN")
-            min_diff_e = float("NaN")
+            # NOTE: donor just means the start, not adjusted for strand
+            # Check if the chromosome of the transcript has any annotation by the reference
+            # create a list in case there are chromosomes present in the input but not in the annotation dictionary junctions_by_chr
+            missing_chr=[]
+            junction_cat = "novel"
+            if (trec.chrom in junctions_by_chr) and (trec.chrom not in missing_chr):
 
-        splice_site = trec.get_splice_site(genome_dict, junction_index)
+                # da_pairs is a sorted list: a binary search instead of a scan of
+                # every reference junction of the chromosome and strand
+                da_pairs = junctions_by_chr[trec.chrom]['da_pairs'][trec.strand]
+                i = bisect.bisect_left(da_pairs, (d,a))
+                if i < len(da_pairs) and da_pairs[i] == (d,a):
+                    junction_cat = "known"
+                    min_diff_s = min_diff_e = 0
+                else:
+                    # Find the closest junction start site
+                    min_diff_s = -find_closest_in_list(junctions_by_chr[trec.chrom]['donors'], d)
+                    # find the closest junction end site
+                    min_diff_e = find_closest_in_list(junctions_by_chr[trec.chrom]['acceptors'], a)
+            
+            else:
+                # if there is no record in the reference of junctions in this chromosome, minimum distances will be NA
+                # add also new chromosome to the junctions_by_chr with one dummy SJ d=1, a=2
+                if trec.chrom not in missing_chr:
+                    missing_chr.append(trec.chrom)
+                min_diff_s = float("NaN")
+                min_diff_e = float("NaN")
+
+            splice_site = trec.get_splice_site(genome_dict, junction_index)
+            if site_cache is not None:
+                site_cache[site_key] = (junction_cat, min_diff_s, min_diff_e, splice_site)
 
         indel_near_junction = "NA"
         if indelInfo is not None:

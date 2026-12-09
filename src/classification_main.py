@@ -67,6 +67,8 @@ def isoform_classification_pipeline(
             junctions_by_gene, start_ends_by_gene = reference.load(chrom)
         group = group_of[chrom]
         junctions_start = handle_junc.tell() if write_junctions else 0
+        # Values of each junction of the chromosome that do not depend on the query
+        site_cache = {}
         for rec in records:
             # Find best reference hit
             isoform_hit = classify_isoform(rec, refs_1exon_by_chr, refs_exons_by_chr, junctions_by_chr,
@@ -76,7 +78,8 @@ def isoform_classification_pipeline(
             if not write_junctions:
                 fout_junc = JunctionRows()
             write_junction_info(rec, junctions_by_chr, accepted_canonical_sites, indelsJunc,
-                                genome_dict, fout_junc, SJcovInfo, SJcovNames, phyloP_reader)
+                                genome_dict, fout_junc, SJcovInfo, SJcovNames, phyloP_reader,
+                                site_cache)
             if not write_junctions:
                 isoforms_junctions({rec.id: isoform_hit}, fout_junc)
 

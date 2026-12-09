@@ -22,15 +22,9 @@ B	BAM_CBACK	9
 """
 
 MAX_DIST_FROM_JUNC = 10 # maximum distance from junction in which we label "indel near junction"
-CIGAR_TYPE_LIST = ['M', 'I', 'D', 'N', 'S', 'H', 'P', '=', 'X', 'B']
 FIELDS_INDEL = ['isoform', 'indelStart', 'indelEnd', 'nt', 'nearJunction', 'junctionStart', 'junctionEnd', 'indelType']
-
-class _NoTable:
-    """Stands for the DictWriter of the indels table when the table is not written."""
-
-    def writerow(self, row):
-        """Discard one row of the indels table."""
-        pass
+# Codes of the CIGAR operations that move along the reference here (M, D, N, P, B)
+REF_ADVANCING_OPS = frozenset((0, 2, 3, 6, 9))
 
 
 def calc_indels_from_sam(samFile, write_table=True):
@@ -42,7 +36,7 @@ def calc_indels_from_sam(samFile, write_table=True):
     """
     sam = pysam.AlignmentFile(samFile, "r")
     fhandle = None
-    fout = _NoTable()
+    fout = None
     if write_table:
         out_file = samFile[:samFile.rfind('.')]+"_indels.txt"
         fhandle = open(out_file, "w")
@@ -57,40 +51,43 @@ def calc_indels_from_sam(samFile, write_table=True):
         # Only primary alignments, otherwise indels of split alignments add up under one isoform (issue #216)
         if read.is_unmapped or read.is_secondary or read.is_supplementary:
             continue
-        cigarLine = read.cigar
-        ## reading splice junctions and storing information
+        ## One pass over the CIGAR collects the splice junctions (donor, acceptor) and the
+        ## indels (0-based start, 1-based end, length, CIGAR code); long reads carry tens of
+        ## indels each, so this loop runs over every read and is kept to integer operations
         pos_start = read.pos # 0-based start
-        spliceSites = []  # list of splice junctions (Interval(donor, acceptor))
-
-        for (cigarType,cigarLength) in cigarLine:
-            if CIGAR_TYPE_LIST[cigarType] in ('M', 'D', 'N', 'P', 'B'):
+        spliceSites = []
+        indels = []
+        for (cigarType,cigarLength) in read.cigar:
+            if cigarType == 1: # insertion
+                indels.append((pos_start, pos_start + 1, cigarLength, cigarType))
+            elif cigarType in REF_ADVANCING_OPS:
                 pos_end = pos_start + cigarLength # 1-based end
-                if (CIGAR_TYPE_LIST[cigarType] == 'N'): # skip (intron)
-                    spliceSites.append(Interval(pos_start, pos_end))
+                if cigarType == 2: # deletion
+                    indels.append((pos_start, pos_end, cigarLength, cigarType))
+                elif cigarType == 3: # skip (intron)
+                    spliceSites.append((pos_start, pos_end))
                 pos_start = pos_end
 
-        ## reading indels, comparing with splice junctions and writing information
-        pos_start = read.pos # 0-based start
+        ## comparing indels with splice junctions and writing information
+        if indels:
+            name = str(read.query_name).split("|")[0]
+            # indels in the sequence
+            indelsTotal[name] += len(indels)
+            # list of splice junctions (Interval(donor, acceptor))
+            spliceIntervals = [Interval(start, end) for (start, end) in spliceSites]
 
-        for (cigarType,cigarLength) in cigarLine:
-            if CIGAR_TYPE_LIST[cigarType] in ('M', 'D', 'N', 'P', 'B'):
-                pos_end = pos_start + cigarLength # 1-based end
+        for (pos_indel, pos_end_indel, cigarLength, cigarType) in indels:
+            # indels near splice sites: abs(x) < MAX_DIST_FROM_JUNC for each distance
+            spliceSitesNearIndel = [
+                sj for sj, (start, end) in zip(spliceIntervals, spliceSites)
+                if (-MAX_DIST_FROM_JUNC < pos_indel - start < MAX_DIST_FROM_JUNC
+                    or -MAX_DIST_FROM_JUNC < pos_indel - end + 1 < MAX_DIST_FROM_JUNC
+                    or -MAX_DIST_FROM_JUNC < pos_end_indel - 1 - start < MAX_DIST_FROM_JUNC
+                    or -MAX_DIST_FROM_JUNC < pos_end_indel - end < MAX_DIST_FROM_JUNC)]
+            if spliceSitesNearIndel:
+                indelsJunc[name].extend(spliceSitesNearIndel)
 
-            if CIGAR_TYPE_LIST[cigarType] in ("I", "D"): # insertion or deletion
-                pos_indel = pos_start  # 0-based
-                pos_end_indel = pos_start+1 if CIGAR_TYPE_LIST[cigarType]=='I' else pos_end # 1-based
-                spliceSitesNearIndel = []
-                name = str(read.query_name).split("|")[0]
-
-                # indels in the sequence
-                indelsTotal[name] += 1
-
-                # indels near spliceSties
-                for sj in spliceSites:
-                    if abs(pos_indel-sj.start) < MAX_DIST_FROM_JUNC or abs(pos_indel-sj.end+1) < MAX_DIST_FROM_JUNC or \
-                       abs(pos_end_indel-1-sj.start) < MAX_DIST_FROM_JUNC or abs(pos_end_indel-sj.end) < MAX_DIST_FROM_JUNC:
-                        spliceSitesNearIndel.append(sj)
-
+            if fout is not None:
                 rec = {'isoform': name,
                        'indelStart': pos_indel + 1, # make start 1-based
                        'indelEnd': pos_end_indel,
@@ -98,7 +95,7 @@ def calc_indels_from_sam(samFile, write_table=True):
                        'nearJunction': "FALSE",
                        'junctionStart': 'NA',
                        'junctionEnd': 'NA',
-                       'indelType': 'insertion' if CIGAR_TYPE_LIST[cigarType]=='I' else 'deletion'}
+                       'indelType': 'insertion' if cigarType == 1 else 'deletion'}
                 if len(spliceSitesNearIndel)==0:
                     fout.writerow(rec)
                 else:
@@ -107,10 +104,6 @@ def calc_indels_from_sam(samFile, write_table=True):
                         rec['junctionStart'] = sj.start + 1  # make start now 1-based
                         rec['junctionEnd'] = sj.end          # end is already 1-based
                         fout.writerow(rec)
-                        indelsJunc[name].append(sj)
-
-            if CIGAR_TYPE_LIST[cigarType] in ('M', 'D', 'N', 'P', 'B'):
-                pos_start = pos_end
 
     sam.close()
     if fhandle is not None:

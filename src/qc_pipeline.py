@@ -1,8 +1,11 @@
+import io
 import os, timeit, sys
 import shutil
 import subprocess
 
+from collections.abc import Iterator
 from csv import DictWriter
+from multiprocessing import Pool, get_start_method
 
 from src.utilities.indels_annot import calc_indels_from_sam
 
@@ -14,7 +17,7 @@ from src.qc_output import (
 )
 from src.helpers import (
     get_corr_filenames, get_class_junc_filenames, get_spill_dir, rename_novel_genes,
-    novel_gene_name, NOVEL_GENE_CATEGORIES,
+    novel_gene_name,
     sequence_correction, needs_corrected_fasta, predictORF, get_corr_bam_name, sort_and_index_alignment
     )
 from src.parsers import (
@@ -152,8 +155,104 @@ def run(args, genome_dict=None, reference=None):
     qc_logger.info(f"SQANTI3 complete in {round(stop3 - start3,2)} sec.")
 
 
+# What _classification_group reads besides its arguments: set by finalize_isoforms before the
+# workers are forked, so they share it instead of receiving it with every group
+_CLASSIFICATION_STATE = {}
+
+
+def _classification_group(path: str, first_novel_index: int, header: list[str] | None
+                          ) -> tuple[str, list[str] | None, dict, dict, int]:
+    """
+    Final values and classification rows of the isoforms of one group.
+
+    Loads the isoforms written by spill_isoforms (and removes the file, which nothing reads
+    again), gives each its novel gene, FSM class, RT switching, FL counts and expression, and
+    formats the rows of the classification with header as its columns.
+
+    :param path: file of the group written by spill_isoforms
+    :param first_novel_index: number of the first novel gene of the group
+    :param header: columns of the classification, or None to take the keys of the first
+                   isoform of the group
+    :return: (rows as tab-separated text, header used or None for a group without isoforms,
+             omitted isoforms (--min_ref_len), output info of every isoform when the CDS GFF or
+             the isoform hits are written, isoforms missing from the FL count file)
+    """
+    state = _CLASSIFICATION_STATE
+    isoforms_info = rename_novel_genes(read_spilled_isoforms(path), state['novel_gene_prefix'],
+                                       first_novel_index)
+    os.remove(path)
+    for iso, hit in isoforms_info.items():
+        hit.FSM_class = state['gene_class_map'][hit.geneName()]
+        if state['RTS_info'] is not None:
+            hit.RTS_stage = "TRUE" if iso in state['RTS_info'] else "FALSE"
+    n_missing_fl = 0
+    if state['fl_counts'] is not None:
+        n_missing_fl = apply_full_length_counts(state['fl_counts'], isoforms_info)
+    assign_expression(isoforms_info, state['exp_dict'], state['gene_exp_dict'])
+
+    if header is None and isoforms_info:
+        header = list(next(iter(isoforms_info.values())).as_dict().keys())
+    rows = io.StringIO()
+    omitted = {}
+    output_info = {}
+    if isoforms_info:
+        fout_class = DictWriter(rows, fieldnames=header, delimiter='\t')
+        for iso, hit in isoforms_info.items():
+            # Isoforms omitted by --min_ref_len are left out of the classification
+            if (state['omit_short'] and hit.ref_length is not None
+                    and int(hit.ref_length) <= state['min_ref_len']):
+                omitted[iso] = hit
+            else:
+                fout_class.writerow(hit.as_dict())
+            # Kept for the files written after the classification (the isoform hits
+            # include the omitted isoforms)
+            if state['keep_output_info']:
+                output_info[iso] = IsoformOutputInfo(hit, state['isoform_hits'])
+    result = (rows.getvalue(), header, omitted, output_info, n_missing_fl)
+
+    return result
+
+
+def _classification_group_task(task: tuple[str, int, list[str] | None]) -> tuple:
+    """_classification_group on a tuple of its arguments, for Pool.imap."""
+    result = _classification_group(*task)
+
+    return result
+
+
+def _classified_groups(groups: list[str], first_novel_indexes: list[int],
+                       n_workers: int) -> Iterator[tuple]:
+    """
+    Results of _classification_group for every group, in the order of groups.
+
+    The groups up to the first one with isoforms are done here, as it gives the header of the
+    classification; the rest, with that header, in up to n_workers forked processes when the
+    start method is fork (imap keeps the order and holds only the results that arrive early).
+
+    :param groups: files of the groups, in output order
+    :param first_novel_indexes: number of the first novel gene of each group
+    :param n_workers: number of processes for the groups after the first one with isoforms
+    :return: generator of the tuples returned by _classification_group
+    """
+    header = None
+    n_done = 0
+    while header is None and n_done < len(groups):
+        group_result = _classification_group(groups[n_done], first_novel_indexes[n_done], None)
+        header = group_result[1]
+        n_done += 1
+        yield group_result
+    tasks = [(groups[i], first_novel_indexes[i], header) for i in range(n_done, len(groups))]
+    if n_workers > 1 and len(tasks) > 1 and get_start_method() == 'fork':
+        with Pool(min(n_workers, len(tasks))) as pool:
+            yield from pool.imap(_classification_group_task, tasks)
+    else:
+        for task in tasks:
+            yield _classification_group(*task)
+
+
 def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_junc_cur, genome_dict,
-                      corrGTF, corrFASTA, corrCDS_GTF_GFF, outputClassPath, outputJuncPath):
+                      corrGTF, corrFASTA, corrCDS_GTF_GFF, outputClassPath, outputJuncPath,
+                      junction_files=None):
     """
     Add what depends on all the isoforms and write the outputs, reading the classified
     isoforms one chromosome at a time (in output order: chunk by chunk, then by chromosome
@@ -171,6 +270,9 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
                             None to find them in the table
     :param fields_junc_cur: header of the junction table
     :param genome_dict: genome already read, or None to read it
+    :param junction_files: junction tables written during the classification, read in order
+                           as one table (one per chunk), or None for the _tmp table of
+                           outputJuncPath. They are removed once the junctions are written.
     """
     groups = [path for paths in group_lists for path in paths]
 
@@ -179,7 +281,10 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
     gene_exp_dict = {} if exp_dict is not None else None
     gene_stats = new_fsm_gene_stats()
     novel_gene_index = 1
+    # Number of the first novel gene of each group, for the second pass
+    first_novel_indexes = []
     for path in groups:
+        first_novel_indexes.append(novel_gene_index)
         for iso, gene, structural_category in read_spilled_summary(path):
             if gene is None:
                 gene = novel_gene_name(novel_gene_index, args.novel_gene_prefix)
@@ -201,7 +306,9 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
     RTS_info = None
     if not args.classification_only:
         qc_logger.info("RT-switching computation")
-        RTS_info = process_rts_by_chromosome(outputJuncPath, args.refFasta, genome_dict, junction_ranges)
+        RTS_info = process_rts_by_chromosome(outputJuncPath, args.refFasta, genome_dict, junction_ranges,
+                                             junction_files=junction_files,
+                                             n_workers=args.cpus)
         qc_logger.info(f"After RTS classification: {n_isoforms}")
 
     #### qc_logger.infoing output file:
@@ -210,38 +317,28 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
     omitted = {}
     output_info = {}
     n_missing_fl = 0
-    novel_gene_index = 1
+    # The groups are loaded, completed and formatted in parallel (most of the time of this
+    # step for millions of reads); each group file is removed once loaded, so the disk does
+    # not hold it while the classification and the junctions are written
+    _CLASSIFICATION_STATE.update(
+        novel_gene_prefix=args.novel_gene_prefix, gene_class_map=gene_class_map,
+        RTS_info=RTS_info, fl_counts=fl_counts, exp_dict=exp_dict, gene_exp_dict=gene_exp_dict,
+        omit_short=omit_short, min_ref_len=int(args.min_ref_len),
+        keep_output_info=bool(args.include_ORF or args.isoform_hits),
+        isoform_hits=args.isoform_hits)
     with open(outputClassPath, 'w') as h:
         fout_class = None
-        for path in groups:
-            isoforms_info = rename_novel_genes(read_spilled_isoforms(path), args.novel_gene_prefix,
-                                               novel_gene_index)
-            novel_gene_index += sum(1 for hit in isoforms_info.values()
-                                    if hit.structural_category in NOVEL_GENE_CATEGORIES)
-            for iso, hit in isoforms_info.items():
-                hit.FSM_class = gene_class_map[hit.geneName()]
-                if RTS_info is not None:
-                    hit.RTS_stage = "TRUE" if iso in RTS_info else "FALSE"
-            if fl_counts is not None:
-                n_missing_fl += apply_full_length_counts(fl_counts, isoforms_info)
-            assign_expression(isoforms_info, exp_dict, gene_exp_dict)
-
+        for rows, header, group_omitted, group_info, group_missing in _classified_groups(
+                groups, first_novel_indexes, args.cpus):
             # Write final classification, with the header of the first isoform
-            if fout_class is None and isoforms_info:
-                header = next(iter(isoforms_info.values())).as_dict().keys()
-                fout_class = DictWriter(h, fieldnames=list(header), delimiter='\t')
+            if fout_class is None and header is not None:
+                fout_class = DictWriter(h, fieldnames=header, delimiter='\t')
                 fout_class.writeheader()
-            for iso, hit in isoforms_info.items():
-                # Isoforms omitted by --min_ref_len are left out of the classification
-                if (omit_short and hit.ref_length is not None
-                        and int(hit.ref_length) <= int(args.min_ref_len)):
-                    omitted[iso] = hit
-                else:
-                    fout_class.writerow(hit.as_dict())
-                # Kept for the files written after the classification (the isoform hits
-                # include the omitted isoforms)
-                if args.include_ORF or args.isoform_hits:
-                    output_info[iso] = IsoformOutputInfo(hit, args.isoform_hits)
+            h.write(rows)
+            omitted.update(group_omitted)
+            output_info.update(group_info)
+            n_missing_fl += group_missing
+    _CLASSIFICATION_STATE.clear()
     if fout_class is None:
         # No isoform: fails as writing the classification of no isoform always did
         write_classification_output({}, outputClassPath)
@@ -254,7 +351,8 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
 
     # Now that RTS info is obtained, we can write the final junctions.txt
     if not args.classification_only:
-        write_junction_output(outputJuncPath, RTS_info, fields_junc_cur)
+        write_junction_output(outputJuncPath, RTS_info, fields_junc_cur, junction_files,
+                              remove_tables=True)
 
     #write omitted isoforms if requested minimum reference length is more than 0,
     #with the classification header even when no isoform is omitted
@@ -265,9 +363,6 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
     #isoform hits to file if requested
     if args.isoform_hits:
         write_isoform_hits(args.dir, args.output, output_info)
-
-    for path in groups:
-        os.remove(path)
 
 
 ### IsoAnnot Lite implementation

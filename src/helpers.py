@@ -672,8 +672,8 @@ def sequence_correction(
     minimap2_preset, minimap2_args, minimap2_index: minimap2 options (--minimap2_preset,
     --minimap2_args, --minimap2_index)
     write_fasta: with a GTF as input, write the corrected FASTA (needs_corrected_fasta)
-    alignment_outputs: False when only the classification, the junctions and the corrected GTF are
-    kept (SQANTI-reads): the aligned input is written to corrSAM without sequences and qualities, and
+    alignment_outputs: False when only the classification and the junctions are kept
+    (SQANTI-reads): the aligned input is written to corrSAM without sequences and qualities, and
     the alignments give no corrected FASTA unless write_fasta asks for it
     alignment_summary: also write the alignment summary of the reads (summarize_alignments), for
     the report of SQANTI-reads
@@ -759,6 +759,22 @@ def needs_corrected_fasta(args) -> bool:
               or (args.short_reads is not None and args.expression is None))
     # SQANTI-reads keeps no corrected FASTA (alignment_outputs, set by qc_argparse)
     result = result and getattr(args, 'alignment_outputs', True)
+
+    return result
+
+
+def needs_corrected_gtf(args) -> bool:
+    """
+    Whether the corrected GTFs of the chunks are combined into the corrected GTF of the run.
+    Without alignment_outputs (the QC of a sample in SQANTI-reads, which takes the junction
+    chains of the reads from the junction table) it is not, unless a step after the chunks
+    reads it: the GFF with CDS (ORF prediction), IsoAnnot Lite or the TUSCO report.
+
+    :param args: QC arguments
+    :return: True if the corrected GTF of the run is written
+    """
+    result = (getattr(args, 'alignment_outputs', True) or args.include_ORF
+              or getattr(args, 'isoAnnotLite', False) or bool(getattr(args, 'tusco', None)))
 
     return result
 

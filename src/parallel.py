@@ -15,7 +15,7 @@ from src.qc_pipeline import finalize_isoforms, run
 from src.parsers import read_genome, reference_by_chromosome
 from src.helpers import (
     align_isoforms, alignment_sam_lines, AlignmentGenomeCheck, without_sequence, get_corr_filenames, get_class_junc_filenames, get_isoform_hits_name, get_pickle_filename, 
-    get_supplementary_name, get_unmapped_name, get_alignment_summary_name, combine_alignment_summaries, get_corr_bam_name, needs_corrected_fasta, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
+    get_supplementary_name, get_unmapped_name, get_alignment_summary_name, combine_alignment_summaries, get_corr_bam_name, needs_corrected_fasta, needs_corrected_gtf, sort_and_index_alignment, is_alignment_file, is_fastq_file, read_fasta_fastq, uncompressed_size, warn_supplementary, warn_unmapped)
 from src.qc_output import cleanup, generate_report, generate_tusco_report
 from src.commands import killed_by_sigkill
 from src.module_logging import qc_logger
@@ -562,9 +562,14 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     write_fasta = needs_corrected_fasta(args)
     if write_fasta:
         f_fasta = open(corrFASTA, 'w')
-    f_gtf = open(corrGTF, 'w')
-    if not args.classification_only:
-        f_junc_temp = open(outputJuncPath+"_tmp", "w")
+    # SQANTI-reads reads no corrected GTF: the GTFs of the chunks (as large as the junction
+    # table on millions of reads) are then only removed
+    write_gtf = needs_corrected_gtf(args)
+    if write_gtf:
+        f_gtf = open(corrGTF, 'w')
+    # The junction tables of the chunks are read in place, as one table, and removed once
+    # the final table is written: not copied into one more table first
+    junction_files = []
 
     # Files of the isoforms classified by each chunk, read one chromosome at a time
     spilled_groups = []
@@ -578,19 +583,14 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
         # removed once copied, so that the disk does not hold two copies of them
         if args.include_ORF:
             with open(_orf) as h: shutil.copyfileobj(h, f_faa)
-        with open(_gtf) as h: shutil.copyfileobj(h, f_gtf)
+        if write_gtf:
+            with open(_gtf) as h: shutil.copyfileobj(h, f_gtf)
         os.remove(_gtf)
         if write_fasta:
             with open(_fasta) as h: shutil.copyfileobj(h, f_fasta)
             os.remove(_fasta)
         if not args.classification_only:
-            with open(f"{_junc}_tmp") as h:
-                if i == 0:
-                    f_junc_temp.write(h.readline())
-                else:
-                    h.readline()
-                shutil.copyfileobj(h, f_junc_temp)
-            os.remove(f"{_junc}_tmp")
+            junction_files.append(f"{_junc}_tmp")
 
         if args.isoform_hits:
             _iso_hits = f"{get_isoform_hits_name(split_d, args.output)}_tmp"
@@ -617,9 +617,8 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
             shutil.move(src_dir, dst_dir)
     if write_fasta:
         f_fasta.close()
-    f_gtf.close()
-    if not args.classification_only:
-        f_junc_temp.close()
+    if write_gtf:
+        f_gtf.close()
     # Close the combined hits so that write_isoform_hits reads all of them
     if args.isoform_hits:
         isoform_hits.close()
@@ -632,7 +631,8 @@ def combine_split_runs(args, split_dirs, genome_dict=None):
     # the RT-switching junctions are found again from the combined junction table)
     fields_junc_cur = headers[0]
     finalize_isoforms(args, spilled_groups, n_isoforms, None, fields_junc_cur, genome_dict,
-                      corrGTF, corrFASTA, corrCDS_GTF_GFF, outputClassPath, outputJuncPath)
+                      corrGTF, corrFASTA, corrCDS_GTF_GFF, outputClassPath, outputJuncPath,
+                      junction_files)
 
     if args.include_ORF:
         f_faa.close()
