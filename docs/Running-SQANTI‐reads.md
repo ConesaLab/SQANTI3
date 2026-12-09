@@ -33,7 +33,7 @@ Only **sampleID** and **file_acc** are required. `sampleID` is the label used fo
 
 then run with `--factor platform`. The extra columns are optional and only used when you name one via `--factor`; if you omit `--factor`, all samples are shown together.
 
-To run SQANTI-reads in _fast_ mode, you must first, run SQANTI3-QC on all your samples individually (great opportunity for you to parallelize this using your system's slurm, gnu parallel or your favourite parallelization method). Using the parameter ```-d/--sqanti_dirs```, you can give sqanti3_reads.py the path to the parent directory where all the SQANTI3-QC output directories are stored.
+To run SQANTI-reads in _fast_ mode, you must first, run SQANTI3-QC on all your samples individually (great opportunity for you to parallelize this using your system's slurm, gnu parallel or your favourite parallelization method). Using the parameter ```-d/--sqanti_dirs```, you can give sqanti3_reads.py the path to the parent directory where all the SQANTI3-QC output directories are stored. SQANTI-reads itself can make these directories, one sample per job, with `--qc_only` (see [Running SQANTI-reads in two steps](#running-sqanti-reads-in-two-steps-per-sample-qc-and-gathering)).
 
 We recommend using _fast_ mode, this ensures you can easily parallelize your work and have more control over mapping parameters. The usual reads pre-processing pipelines for ONT and PacBio to run SQANTI-reads include:  
 - For ONT: Running pychopper to strand the reads, remove primers and polyA tails.  
@@ -93,6 +93,30 @@ Fastq files are named {file_acc}\*.fastq, {file_acc}\*.fq or the same with `.gz`
 
 As in _fast_ mode, you can add extra design columns (e.g. `platform`, `age`) and pass `--factor <column>` to facet the plots, and `--report {pdf,html,both}` to choose the report format.
 
+### Running SQANTI-reads in two steps: per-sample QC and gathering
+
+A run of the _simple_ mode makes the SQANTI3-QC of all the samples in a single job, which needs enough memory for the samples that run at the same time and starts again from scratch if one of them fails. With many or large samples, the work can be split in two steps instead:
+
+1. **Per-sample QC** (`--qc_only`): one run per sample (or per group of samples), each one a separate job of your cluster or workflow manager. It runs the SQANTI3-QC of the samples of its design file, as the _simple_ mode does, and leaves in `<output>/<file_acc>/` only what the second step reads: `{sampleID}_classification.txt`, `{sampleID}_junctions.txt`, `{sampleID}_corrected.gtf` and the `logs` folder (everything, with `--keep_intermediates`). It does not compute the UJC hashes, tables or plots, so their options are ignored. It needs `--refFasta`, and it cannot be combined with `--sqanti_dirs`.
+2. **Gathering** (`--sqanti_dirs`): one run over all the samples, which is the _fast_ mode with the folders written by the first step. It groups the novel genes of all the samples (a novel gene gets the same name in every sample), computes the UJC hashes and makes the tables, plots and report. It does not need `--refFasta` and does not change the files in `--sqanti_dirs`.
+
+Before anything is processed, the gathering run checks that every sample of the design has its classification, junctions and corrected GTF in `--sqanti_dirs` (with `--skip_hash`, its reads classification and junctions), and reports all the samples with missing files in a single error. A sample whose files are missing has its QC run in the gathering run instead, as in _simple_ mode, when its reads are in `--raw_data_dir` and `--refFasta` is given; a line in the log says so.
+
+The output is the same as that of a single _simple_ run of all the samples. The order of the rows of the classification and junction files depends on the number of chunks of the QC of each sample (`-n`), so it can differ from a single run that splits the samples in a different number of chunks; the rows themselves are the same.
+
+Example with three samples, the per-sample runs in the same output folder:
+```
+# step 1: one job per sample, each with a design file of one row
+python sqanti3_reads.py --qc_only --design design_S1.csv --refGTF hg38.ensGene.gtf --refFasta hg38.fa --raw_data_dir reads/ --output qc/ -t 4
+python sqanti3_reads.py --qc_only --design design_S2.csv --refGTF hg38.ensGene.gtf --refFasta hg38.fa --raw_data_dir reads/ --output qc/ -t 4
+python sqanti3_reads.py --qc_only --design design_S3.csv --refGTF hg38.ensGene.gtf --refFasta hg38.fa --raw_data_dir reads/ --output qc/ -t 4
+
+# step 2: once all of them have finished, gather the samples of design.csv
+python sqanti3_reads.py --design design.csv --refGTF hg38.ensGene.gtf --sqanti_dirs qc/ --output results/ --report both
+```
+
+Each per-sample run of the example writes its own folder `qc/<file_acc>/`. Runs in separate output folders also work, as long as `--sqanti_dirs` then points at a folder with one sub-folder (or a link to it) per `file_acc`.
+
 ## Getting ready
 
 Before running SQANTI-reads, you will need to:
@@ -112,7 +136,7 @@ The SQANTI-reads script accepts the following arguments:
 ```
 usage: sqanti3_reads.py [-h] [--refFasta REFFASTA] --refGTF REFGTF -de
                         INDESIGN [-i INPUT_DIR] [-p PREFIX] [-d SQANTI_DIRS]
-                        [-o OUTPUT] [--report {pdf,html,both}]
+                        [--qc_only] [-o OUTPUT] [--report {pdf,html,both}]
                         [--config CONFIG] [--all_tables] [--pca_tables]
                         [--min_ref_len MIN_REF_LEN] [-ge ANNOTEXP]
                         [-je JXNEXP] [-pc PERCCOV] [-pj PERCMAXJXN]
@@ -149,9 +173,22 @@ Input/Output options:
                         SQANTI-reads output filename prefix. Default:
                         sqantiReads
   -d SQANTI_DIRS, --sqanti_dirs SQANTI_DIRS
-                        Directory containing existing SQANTI3 output folders.
-                        Use this to skip re-running QC and proceed directly to
-                        aggregation.
+                        Directory containing existing SQANTI3 output folders
+                        (e.g. those of --qc_only runs). Use this to skip
+                        re-running QC and proceed directly to aggregation.
+                        Every sample must have its classification, junctions
+                        and corrected GTF there (only the reads
+                        classification and junctions with --skip_hash),
+                        unless its reads are in --raw_data_dir and --refFasta
+                        is given, in which case its QC is run.
+  --qc_only             Run only the SQANTI3-QC of each sample of the design
+                        and keep its classification, junctions and corrected
+                        GTF in the output directory, without UJC hashing,
+                        tables or plots (their options are ignored). Gather
+                        the samples afterwards with --sqanti_dirs pointing at
+                        that directory, so that each sample can be a separate
+                        job. Requires --refFasta; not allowed with
+                        --sqanti_dirs
   -o OUTPUT, --output OUTPUT
                         Directory for output sqanti_reads files (plots,
                         tables, design file). Default: Directory where the

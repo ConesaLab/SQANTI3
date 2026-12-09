@@ -91,12 +91,80 @@ def _run_parallel(func, items, jobs):
         # list() forces evaluation so any worker exception is re-raised here.
         list(ex.map(func, items))
 
+def _missing_qc_outputs(args, sample_id: str, file_acc: str) -> list[str]:
+    """Names of the SQANTI3-QC outputs of a sample that are not in --sqanti_dirs.
+
+    The UJC step reads the classification and the corrected GTF of the sample, and the tables
+    read its junctions; with --skip_hash, the reads classification already carries the hashes.
+
+    :param args: SQANTI-reads arguments (sqanti_dirs and SKIPHASH)
+    :param sample_id: sampleID of the sample, the prefix of its files
+    :param file_acc: file_acc of the sample, its folder in --sqanti_dirs
+    :return: names of the missing files, empty when the sample can be gathered from there
+    """
+    if getattr(args, "SKIPHASH", False):
+        suffixes = ("_reads_classification.txt", "_junctions.txt")
+    else:
+        suffixes = ("_classification.txt", "_junctions.txt", "_corrected.gtf")
+    sample_dir = os.path.join(args.sqanti_dirs, str(file_acc))
+    result = [f"{sample_id}{suffix}" for suffix in suffixes
+              if not os.path.isfile(os.path.join(sample_dir, f"{sample_id}{suffix}"))]
+
+    return result
+
+def check_sqanti_dirs(args, df: pd.DataFrame) -> pd.Series:
+    """Tell which samples are gathered from --sqanti_dirs, before any sample is processed.
+
+    A sample without its SQANTI3-QC outputs there has its QC run, as in simple mode, when its
+    reads are in --raw_data_dir and --refFasta is given; not with --skip_hash, which reads the
+    hashed classification from --sqanti_dirs. All the other such samples are reported in one
+    error, so that a run with many samples does not fail on them one at a time.
+
+    :param args: SQANTI-reads arguments
+    :param df: design table, with the sampleID and file_acc columns
+    :return: boolean Series aligned with df, True for the samples gathered from --sqanti_dirs
+    :raises SystemExit: if any sample has neither its QC outputs nor reads to run its QC
+    """
+    design_accs = df['file_acc'].astype(str).tolist()
+    can_run_qc = (not getattr(args, "SKIPHASH", False) and bool(args.refFasta)
+                  and os.path.isfile(args.refFasta))
+    gathered = []
+    problems = []
+    for sample_id, file_acc in zip(df['sampleID'], design_accs):
+        missing = _missing_qc_outputs(args, sample_id, file_acc)
+        reads_file = None
+        if missing and can_run_qc:
+            # Same order of preference as get_method_runSQANTI3
+            reads_file = (_find_sample_file(args.input_dir, file_acc, ".g*f", design_accs)
+                          or _find_sample_file(args.input_dir, file_acc, ".[bs]am", design_accs)
+                          or _find_sample_file(args.input_dir, file_acc, FASTQ_EXTENSIONS,
+                                               design_accs))
+        if missing and reads_file is not None:
+            reads_logger.info(f"Sample {sample_id}: {', '.join(missing)} not in "
+                              f"{os.path.join(args.sqanti_dirs, file_acc)}, so its SQANTI3-QC "
+                              f"is run from {reads_file}")
+        elif missing:
+            problems.append(f"  {sample_id} (folder {file_acc}): {', '.join(missing)}")
+        gathered.append(not missing)
+    if problems:
+        reads_logger.error(
+            f"ERROR: SQANTI3-QC outputs missing in --sqanti_dirs {args.sqanti_dirs} (one folder "
+            f"per file_acc, files prefixed with the sampleID):\n" + "\n".join(problems)
+            + "\nRun the QC of these samples first (e.g. sqanti3_reads.py --qc_only), or put "
+            "their reads in --raw_data_dir and give --refFasta (not possible with --skip_hash)")
+        sys.exit(-1)
+    result = pd.Series(gathered, index=df.index)
+
+    return result
+
 def fill_design_table(args):
     df = pd.read_csv(args.inDESIGN, sep = ",")
     # If number of columns is less than 2, probably wrongly formatted
     if df.shape[1] < 2:
         reads_logger.error(f"ERROR: {args.inDESIGN} is incorrectly formatted, is it not separated by commas?")
         sys.exit(-1)
+    if args.sqanti_dirs:
+        gathered = check_sqanti_dirs(args, df)
 
     # Create the new columns
     # We always overwrite these columns to ensure they match the current run arguments
@@ -113,11 +181,12 @@ def fill_design_table(args):
         df['classification_file'] = args.OUTPUT + '/' + df['file_acc'] + '/' + df['sampleID'] + '_reads_classification.txt'
     
     # Junction file is the INPUT file we need to read
-    # If using sqanti_dirs (fast mode), it's there. If running from scratch, it will be in OUTPUT.
-    # We default to pointing to sqanti_dirs here; if running from scratch, get_method_runSQANTI3 logic 
-    # implies we'll find it eventually or create it.
+    # It is in sqanti_dirs for the samples gathered from there (fast mode), and in OUTPUT for
+    # those whose QC this run makes (simple mode, or a sample missing from sqanti_dirs).
     if args.sqanti_dirs:
-         df['junction_file'] = args.sqanti_dirs + '/' + df['file_acc'] + '/' + df['sampleID'] + '_junctions.txt'
+         gathered_files = args.sqanti_dirs + '/' + df['file_acc'] + '/' + df['sampleID'] + '_junctions.txt'
+         output_files = args.OUTPUT + '/' + df['file_acc'] + '/' + df['sampleID'] + '_junctions.txt'
+         df['junction_file'] = gathered_files.where(gathered, output_files)
     else:
          # If no sqanti_dirs provided, we assume we are generating it in OUTPUT
          df['junction_file'] = args.OUTPUT + '/' + df['file_acc'] + '/' + df['sampleID'] + '_junctions.txt'
@@ -433,30 +502,12 @@ def get_method_runSQANTI3(args, df):
         file_acc = row['file_acc']
         sampleID = row['sampleID']
         
-        # Only check for existing SQANTI3 output if sqanti_dirs is provided
-        if args.sqanti_dirs:
-            classification_file = os.path.join(args.sqanti_dirs, file_acc, f"{sampleID}_classification.txt")
-            junction_file = row["junction_file"]
-
-            # Check for directory containing classification and junction file
-            directory_path = os.path.join(args.sqanti_dirs, file_acc)
-
+        # A sample with all its SQANTI3 outputs in sqanti_dirs is gathered from there (fast
+        # mode); fill_design_table already checked that the QC of the others can be run
+        if args.sqanti_dirs and not _missing_qc_outputs(args, sampleID, file_acc):
             if args.verbose:
-                reads_logger.debug(f"Checking for directory: {directory_path}")
-                reads_logger.debug(f"Checking for classification file: {classification_file}")
-                reads_logger.debug(f"Checking for junction file: {junction_file}")
-
-            if os.path.isdir(directory_path):
-                classification_file_path = os.path.join(classification_file)
-                junction_file_path = os.path.join(junction_file)
-                
-                if os.path.isfile(classification_file_path) and os.path.isfile(junction_file_path):
-                    if args.verbose:
-                        reads_logger.debug(f"[INFO] You inputted SQANTI3 directories, we will run sqanti_reads in fast mode for sample {directory_path}")
-                    continue
-                else:
-                     if args.verbose:
-                         reads_logger.debug(f"Directory found but files missing:\n  Class: {os.path.isfile(classification_file_path)}\n  Junc: {os.path.isfile(junction_file_path)}")
+                reads_logger.debug(f"[INFO] You inputted SQANTI3 directories, we will run sqanti_reads in fast mode for sample {os.path.join(args.sqanti_dirs, file_acc)}")
+            continue
         
         # Check for .gtf or .gff file
         gtf_files = _find_sample_file(args.input_dir, str(file_acc), ".g*f", design_accs)
@@ -839,6 +890,14 @@ def main():
         if not os.path.isfile(args.minimap2_index):
             print(f"ERROR: --minimap2_index {args.minimap2_index} not found", file=sys.stderr)
             sys.exit(-1)
+    # --qc_only makes the QC outputs that a later run gathers with --sqanti_dirs
+    if args.QCONLY and args.sqanti_dirs:
+        print("ERROR: --qc_only runs the SQANTI3-QC of the samples and --sqanti_dirs gathers "
+              "existing QC outputs; use them in separate runs", file=sys.stderr)
+        sys.exit(-1)
+    if args.QCONLY and not args.refFasta:
+        print("ERROR: --qc_only needs the reference genome (--refFasta)", file=sys.stderr)
+        sys.exit(-1)
 
     # Ensure output directory exists
     if not os.path.exists(args.OUTPUT):
@@ -851,6 +910,10 @@ def main():
         log_level = logging.INFO
     
     update_logger(reads_logger, args.OUTPUT, "reads", log_level)
+    if args.QCONLY:
+        reads_logger.info("--qc_only set: running only the SQANTI3-QC of each sample; UJC "
+                          "hashing, tables and plots (and their options) are left to a run "
+                          f"with --sqanti_dirs {args.OUTPUT}")
 
     # Check and read design file
     df = fill_design_table(args)
@@ -871,13 +934,15 @@ def main():
         reads_logger.error(f"{error} Exiting with code {KILLED_EXIT_CODE}")
         sys.exit(KILLED_EXIT_CODE)
 
-    # Make UJC and hash
-    if not args.SKIPHASH:
+    # Make UJC and hash. Not with --qc_only: the novel genes are grouped over all the samples,
+    # so the hashing is left to the run that gathers them
+    if not args.SKIPHASH and not args.QCONLY:
         make_UJC_hash(args, df)
 
     # Run plotting script directly as a function call
-    if args.SKIPPLOTS:
-        reads_logger.info("--skip_plots set: skipping SQANTI-reads tables and plots generation.")
+    if args.SKIPPLOTS or args.QCONLY:
+        reads_logger.info(f"{'--qc_only' if args.QCONLY else '--skip_plots'} set: skipping "
+                          "SQANTI-reads tables and plots generation.")
         return
 
     reads_logger.info("Running SQANTI-reads tables and plots generation...")
