@@ -172,6 +172,9 @@ def _run_qc_in_process(cmd, genome_dict, reference, keep_intermediates):
         if isinstance(handler, logging.FileHandler):
             handler.close()
     qc_args = qc_argparse().parse_args(cmd[2:])
+    # The QC writes no corrected FASTA, sorted BAM or indels table that would be removed below,
+    # and keeps its copy of the alignments without sequences
+    qc_args.alignment_outputs = keep_intermediates
     run_qc(qc_args, genome_dict, reference)
     # After the QC, SQANTI-reads only reads the classification and the corrected GTF (UJC
     # step) and the junctions (tables and report) of the sample
