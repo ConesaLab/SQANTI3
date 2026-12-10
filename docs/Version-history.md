@@ -10,6 +10,18 @@ See the dedicated site for [installation instructions](Dependencies-and-installa
 
 
 
+## SQANTI3 v6.2 (in development)
+
+#### Major changes:
+- **Rescue by mapping gives different results than v6.1** ([PR #650](https://github.com/ConesaLab/SQANTI3/pull/650)). ⚠️**Warning**: with `--mode full`, the rescued transcriptome and the requantified counts of the same data can differ from v6.1, for the two reasons below. The automatic rescue is not affected.
+    - FSM and ISM artifacts whose reference transcript kept an FSM isoform are now rescue candidates. Before, they were not mapped and their counts went to the gene residual. In our tests, most of the new candidates are ISM artifacts.
+    - The mapping of candidates to targets now reports every hit of a candidate (`-N 1000` in minimap2). Before, minimap2 kept one primary and five secondary alignments, so a candidate with more than six similar targets lost some of them, and which ones depended on the content of the targets file. In a human transcriptome with 78,790 candidates, 52% of them reached that limit, 11% of the candidates changed their assigned transcripts, and 1.3% of the counts moved. The run time of the rescue went from 3 min 55 s to 4 min 18 s.
+
+#### Minor fixes/enhancements:
+- With `--rescue_mono_exonic fsm` and `--mode full`, mono-exonic FSM artifacts are kept as rescue candidates, and only the mono-exonic artifacts of other categories are left out. Before, `fsm` left out every mono-exonic candidate, like `none` ([PR #650](https://github.com/ConesaLab/SQANTI3/pull/650)).
+
+_______
+
 ## SQANTI3 v6.1 [LATEST, 20/10/2026]
 
 #### Major changes:
