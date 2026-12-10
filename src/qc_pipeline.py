@@ -11,7 +11,7 @@ from src.utilities.indels_annot import calc_indels_from_sam
 
 from src.qc_output import (
     cleanup, generate_report, generate_tusco_report, save_isoforms_info,
-    write_classification_output, write_isoform_hits, write_junction_output,
+    write_classification_output, write_isoform_hits, write_junction_output, write_junction_parquet,
     write_omitted_isoforms, write_collapsed_GFF_with_CDS, IsoformOutputInfo,
     read_spilled_isoforms, read_spilled_summary
 )
@@ -364,10 +364,17 @@ def finalize_isoforms(args, group_lists, n_isoforms, junction_ranges, fields_jun
     if args.include_ORF:
         write_collapsed_GFF_with_CDS(output_info, corrGTF, corrCDS_GTF_GFF)
 
-    # Now that RTS info is obtained, we can write the final junctions.txt
+    # Now that RTS info is obtained, we can write the final junctions.txt. With --parquet and
+    # no later step that reads the text (report, IsoAnnot Lite), they are written in Parquet
+    # straight away
     if not args.classification_only:
-        write_junction_output(outputJuncPath, RTS_info, fields_junc_cur, junction_files,
-                              remove_tables=True)
+        if (getattr(args, 'parquet', False) and getattr(args, 'report', 'html') == 'skip'
+                and not getattr(args, 'isoAnnotLite', False)):
+            write_junction_parquet(os.path.splitext(outputJuncPath)[0] + ".parquet", RTS_info,
+                                   fields_junc_cur, junction_files, remove_tables=True)
+        else:
+            write_junction_output(outputJuncPath, RTS_info, fields_junc_cur, junction_files,
+                                  remove_tables=True)
 
     #write omitted isoforms if requested minimum reference length is more than 0,
     #with the classification header even when no isoform is omitted

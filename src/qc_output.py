@@ -8,6 +8,7 @@ from itertools import chain
 from bx.intervals import Interval
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.csv as pa_csv
 import pyarrow.parquet as pq
 
@@ -118,16 +119,17 @@ def write_junction_output(outputJuncPath, RTS_info, fields_junc_cur, junction_fi
                 os.remove(path)
 
 
-def _text_column_types(txt_path: str, names: list[str]) -> dict:
+def _text_column_types(txt_paths: list[str], names: list[str]) -> dict:
     """
     Arrow type of each column of a tab-separated table, as pandas infers it from the whole
-    table. Each block of about PARQUET_BLOCK_BYTES is parsed on its own (pyarrow fixes the
+    table, which may be split in several files with the same header (the junctions of the
+    chunks). Each block of about PARQUET_BLOCK_BYTES is parsed on its own (pyarrow fixes the
     types of a streamed table on its first block) and the types of the blocks are joined:
     integers with decimals are float64, any other mix is text. A column without any value
     is float64, as pandas reads it, and the columns of a table without rows are text.
 
-    :param txt_path: tab-separated table with a header line
-    :param names: names of its columns, in order
+    :param txt_paths: tab-separated tables, each with a header line
+    :param names: names of their columns, in order
     :return: dict of column name -> pyarrow DataType (int64, float64, bool or string)
     """
     seen = {name: set() for name in names}
@@ -136,23 +138,24 @@ def _text_column_types(txt_path: str, names: list[str]) -> dict:
         'read_options': pa_csv.ReadOptions(column_names=names),
         'parse_options': pa_csv.ParseOptions(delimiter='\t'),
         'convert_options': _text_convert_options()}
-    with open(txt_path, 'rb') as handle:
-        handle.readline()
-        data = b''
-        more = True
-        while more:
-            block = handle.read(PARQUET_BLOCK_BYTES)
-            more = bool(block)
-            data += block
-            # Blocks end at a line end, so that no row is split between two of them
-            cut = data.rfind(b'\n') + 1 if more else len(data)
-            if data[:cut].strip():
-                table = pa_csv.read_csv(pa.BufferReader(data[:cut]), **options)
-                n_rows += table.num_rows
-                for name, column_type in zip(table.column_names, table.schema.types):
-                    if not pa.types.is_null(column_type):
-                        seen[name].add(column_type)
-            data = data[cut:]
+    for txt_path in txt_paths:
+        with open(txt_path, 'rb') as handle:
+            handle.readline()
+            data = b''
+            more = True
+            while more:
+                block = handle.read(PARQUET_BLOCK_BYTES)
+                more = bool(block)
+                data += block
+                # Blocks end at a line end, so that no row is split between two of them
+                cut = data.rfind(b'\n') + 1 if more else len(data)
+                if data[:cut].strip():
+                    table = pa_csv.read_csv(pa.BufferReader(data[:cut]), **options)
+                    n_rows += table.num_rows
+                    for name, column_type in zip(table.column_names, table.schema.types):
+                        if not pa.types.is_null(column_type):
+                            seen[name].add(column_type)
+                data = data[cut:]
     result = {}
     for name in names:
         types = seen[name]
@@ -204,18 +207,32 @@ def write_table_parquet(txt_path: str, parquet_path: str, group_column: str = 'c
     """
     with open(txt_path) as handle:
         names = handle.readline().rstrip('\r\n').split('\t')
-    column_types = _text_column_types(txt_path, names)
+    column_types = _text_column_types([txt_path], names)
     schema = pa.schema([(name, column_types[name]) for name in names])
     reader = pa_csv.open_csv(txt_path,
                              read_options=pa_csv.ReadOptions(block_size=PARQUET_BLOCK_BYTES,
                                                              use_threads=False),
                              parse_options=pa_csv.ParseOptions(delimiter='\t'),
                              convert_options=_text_convert_options(column_types))
+    _write_batches_parquet(reader, schema, parquet_path, group_column)
+
+
+def _write_batches_parquet(batches, schema: pa.Schema, parquet_path: str,
+                           group_column: str) -> None:
+    """
+    Write record batches to a Parquet file (zstd), with a row group for each run of
+    group_column, of at most PARQUET_ROW_GROUP_ROWS rows.
+
+    :param batches: iterable of pyarrow RecordBatch with the given schema
+    :param schema: schema of the batches and of the file
+    :param parquet_path: Parquet file to write
+    :param group_column: column whose runs of equal values start a new row group
+    """
     parquet_writer = pq.ParquetWriter(parquet_path, schema, compression='zstd')
     pending = []
     n_pending = 0
     current = None
-    for batch in reader:
+    for batch in batches:
         groups = batch.column(group_column).to_numpy(zero_copy_only=False)
         bounds = [0, *(np.flatnonzero(groups[1:] != groups[:-1]) + 1).tolist(), len(groups)]
         for start, end in zip(bounds[:-1], bounds[1:]):
@@ -230,6 +247,76 @@ def write_table_parquet(txt_path: str, parquet_path: str, group_column: str = 'c
         parquet_writer.write_table(pa.Table.from_batches(pending),
                                    row_group_size=PARQUET_ROW_GROUP_ROWS)
     parquet_writer.close()
+
+
+def _has_rows(txt_path: str) -> bool:
+    """
+    Whether a tab-separated table with a header line has any line after it.
+
+    :param txt_path: table file
+    :return: True if a line follows the header
+    """
+    with open(txt_path, 'rb') as handle:
+        handle.readline()
+        result = bool(handle.read(1 << 16).strip())
+
+    return result
+
+
+def write_junction_parquet(parquet_path: str, RTS_info: dict, fields_junc_cur: list[str],
+                           junction_files: list[str] | None = None,
+                           remove_tables: bool = False) -> None:
+    """
+    Write the final junctions in Parquet straight from the junction tables of the
+    classification, without the text table: the Parquet table that write_table_parquet
+    writes from the table of write_junction_output. The types of the columns are those of
+    all the tables together (RTS_junction is boolean), and each table is then converted one
+    block at a time, its RTS_junction set from RTS_info.
+
+    :param parquet_path: Parquet file to write
+    :param RTS_info: isoform -> junction numbers with RT-switching (isoforms without any may
+        be absent)
+    :param fields_junc_cur: header of the junction tables, as write_junction_output writes it
+    :param junction_files: junction tables in output order (default: the _tmp table of the
+        junctions)
+    :param remove_tables: remove each table once it is written
+    """
+    if junction_files is None:
+        junction_files = [os.path.splitext(parquet_path)[0] + ".txt_tmp"]
+    names = list(fields_junc_cur)
+    tables = [path for path in junction_files if _has_rows(path)]
+    column_types = _text_column_types(tables, names)
+    # TRUE/FALSE in every row; a table without rows is text, as from its text table
+    if tables:
+        column_types['RTS_junction'] = pa.bool_()
+    schema = pa.schema([(name, column_types[name]) for name in names])
+    rts_index = names.index('RTS_junction')
+    rts_keys = pa.array([f"{isoform}\t{number}" for isoform, numbers in RTS_info.items()
+                         for number in numbers], pa.string())
+
+    def _batches():
+        """Batches of every table, with their RT-switching flags."""
+        for path in junction_files:
+            if path in tables:
+                reader = pa_csv.open_csv(
+                    path,
+                    read_options=pa_csv.ReadOptions(block_size=PARQUET_BLOCK_BYTES,
+                                                    use_threads=False),
+                    parse_options=pa_csv.ParseOptions(delimiter='\t'),
+                    convert_options=_text_convert_options(
+                        {**column_types, 'RTS_junction': pa.string()}))
+                for batch in reader:
+                    keys = pc.binary_join_element_wise(
+                        pc.cast(batch.column('isoform'), pa.string()),
+                        pc.cast(batch.column('junction_number'), pa.string()), '\t')
+                    columns = batch.columns
+                    columns[rts_index] = pc.fill_null(pc.is_in(keys, value_set=rts_keys),
+                                                      False)
+                    yield pa.RecordBatch.from_arrays(columns, schema=schema)
+            if remove_tables:
+                os.remove(path)
+
+    _write_batches_parquet(_batches(), schema, parquet_path, 'chrom')
 
 
 def write_isoform_hits(outdir,prefix, isoforms_info):
