@@ -129,6 +129,10 @@ def run(args, genome_dict=None, reference=None):
         SJcovNames, SJcovInfo, fields_junc_cur, ratio_TSS_dict, cage_peak_obj,
         polya_peak_obj, polyA_motif_list, phyloP_reader, spill_dir,
         write_junctions=not args.classification_only)
+    # The genePred written from the alignments (SQANTI-reads) is read by the classification
+    # only: remove it now, not with the other intermediate files once the run ends
+    if not write_gtf:
+        os.remove(corrgenPred)
 
 
     qc_logger.info(f"Number of classified isoforms: {spilled['n_isoforms']}")

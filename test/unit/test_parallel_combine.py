@@ -42,6 +42,14 @@ def test_concat_tables_skips_missing_files(tmp_path):
     assert concat_tables([str(tmp_path / "0.txt"), t2], str(out)) == 1
     assert out.read_text() == "isoform\tvalue\nPB.2.1\t2\n"
 
+def test_concat_tables_removes_inputs(tmp_path):
+    t1 = write(tmp_path / "0.txt", "isoform\tvalue\nPB.1.1\t1\n")
+    t2 = write(tmp_path / "1.txt", "isoform\tvalue\nPB.2.1\t2\n")
+    out = tmp_path / "combined.txt"
+    assert concat_tables([t1, str(tmp_path / "2.txt"), t2], str(out), remove_inputs=True) == 2
+    assert out.read_text() == "isoform\tvalue\nPB.1.1\t1\nPB.2.1\t2\n"
+    assert not os.path.exists(t1) and not os.path.exists(t2)
+
 def test_concat_tables_no_inputs_writes_nothing(tmp_path):
     out = tmp_path / "combined.txt"
     assert concat_tables([str(tmp_path / "0.txt"), str(tmp_path / "1.txt")], str(out)) == 0

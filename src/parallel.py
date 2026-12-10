@@ -471,10 +471,11 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
     run_workers(workers, max_workers, shared_inputs=genome_dict is not None)
     return [d for (d,x) in split_outs]
 
-def concat_tables(in_files, out_file):
+def concat_tables(in_files, out_file, remove_inputs=False):
     """
     Concatenate tab-separated files that share a one-line header, keeping the header once.
     Missing input files are skipped. out_file is only written if at least one input exists.
+    With remove_inputs, each input is removed once copied.
 
     :return: number of data lines written
     """
@@ -491,6 +492,8 @@ def concat_tables(in_files, out_file):
                 for line in h:
                     out.write(line)
                     n_lines += 1
+            if remove_inputs:
+                os.remove(in_file)
     return n_lines
 
 def concat_sams(in_files, out_file):
@@ -528,16 +531,19 @@ def combine_alignment_outputs(args, split_dirs):
         concat_tables([indels_name(sam) for sam in split_sams], indels_name(corrSAM))
         sort_and_index_alignment(corrSAM, get_corr_bam_name(args.dir, args.output), args.cpus)
 
-    # Same warnings as a run without chunks, now with the final paths (the chunks only log a debug line)
+    # Same warnings as a run without chunks, now with the final paths (the chunks only log a debug line).
+    # The reports of the chunks are removed once combined (they are as large as the combined ones).
     supplementary_file = get_supplementary_name(args.dir, args.output)
     n_split = 0
-    if concat_tables([get_supplementary_name(d, args.output) for d in split_dirs], supplementary_file) > 0:
+    if concat_tables([get_supplementary_name(d, args.output) for d in split_dirs], supplementary_file,
+                     remove_inputs=True) > 0:
         with open(supplementary_file) as h:
             n_split = len({line.split('\t')[0] for line in h} - {"isoform"})
     warn_supplementary(n_split, supplementary_file)
 
     unmapped_file = get_unmapped_name(args.dir, args.output)
-    n_unmapped = concat_tables([get_unmapped_name(d, args.output) for d in split_dirs], unmapped_file)
+    n_unmapped = concat_tables([get_unmapped_name(d, args.output) for d in split_dirs], unmapped_file,
+                               remove_inputs=True)
     warn_unmapped(n_unmapped, unmapped_file)
 
     if getattr(args, 'alignment_summary', False):
