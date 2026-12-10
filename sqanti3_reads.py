@@ -2,6 +2,8 @@
 import argparse
 import subprocess, os, sys, fnmatch, shutil
 import numpy as np
+import pyarrow as pa
+import pyarrow.csv as pa_csv
 import pandas as pd
 import hashlib
 import pysam
@@ -75,6 +77,11 @@ INPUT_BYTES_PER_READ_DEFAULT = 2_000
 TABLES_MEMORY_FIXED = 200_000_000
 UJC_MEMORY_PER_BYTE = 1.4
 TABLES_MEMORY_PER_BYTE = 3.5
+# Bytes of a text table parsed and converted to pandas at a time by _read_text_columns
+TEXT_READ_BLOCK_SIZE = 1 << 20
+# Values that pd.read_csv reads as missing by default (pandas STR_NA_VALUES)
+PANDAS_NA_VALUES = ['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan', '1.#IND',
+                    '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None', 'n/a', 'nan', 'null']
 
 
 def _run_parallel(func, items, jobs):
@@ -727,6 +734,49 @@ def _build_ujc_chains(inputPathPrefix, outputPathPrefix):
         reads_logger.error(f"ERROR building UJC chains (awk) from {input_junctions}")
         sys.exit(-1)
 
+def _read_text_columns(path: str, columns: list[str], header: bool = True) -> pd.DataFrame:
+    """Read columns of a tab-separated table as text, as pd.read_csv(dtype="str") reads them.
+
+    The table is parsed by pyarrow: the C parser of pandas took most of the UJC step on the
+    classification of millions of reads. It is read and converted one block at a time, as the
+    whole Arrow table plus its parse buffers and the Python strings of pandas, held at once,
+    doubled the peak of the step. The values that pandas reads as missing by default are NaN,
+    the rest are the text of the file. An empty file (a sample without multi-exon reads) is
+    read by pandas, as pyarrow cannot read it.
+
+    :param path: table file
+    :param columns: names of the columns to read (header = True), or of all the columns of a
+        file without header
+    :param header: whether the first line of the file names its columns
+    :return: the columns, in file order, as object columns of str and NaN
+    """
+    if os.path.getsize(path) == 0:
+        result = pd.read_csv(path, sep = "\t", names = columns, dtype = "str")
+    else:
+        reader = pa_csv.open_csv(
+            path,
+            read_options = pa_csv.ReadOptions(column_names = None if header else columns,
+                                              block_size = TEXT_READ_BLOCK_SIZE),
+            parse_options = pa_csv.ParseOptions(delimiter = "\t"),
+            convert_options = pa_csv.ConvertOptions(
+                include_columns = columns, column_types = {col: pa.string() for col in columns},
+                null_values = PANDAS_NA_VALUES, strings_can_be_null = True))
+        frames = [batch.to_pandas() for batch in reader]
+        if frames:
+            result = pd.concat(frames, ignore_index = True)
+        else:
+            result = reader.schema.empty_table().to_pandas()
+        del frames
+        # pyarrow gives None where pandas gives NaN
+        for col in result.columns:
+            missing = result[col].isna().to_numpy()
+            if missing.any():
+                values = result[col].to_numpy(dtype = object, copy = True)
+                values[missing] = np.nan
+                result[col] = values
+
+    return result
+
 def _read_ujc_chains(inputPathPrefix, outputPathPrefix):
     """Classification of a sample joined with the junction chains of its transcripts.
 
@@ -746,11 +796,23 @@ def _read_ujc_chains(inputPathPrefix, outputPathPrefix):
     # 7=structural_category, 11=associated_transcript. (Earlier code mislabeled
     # col 2=start as "strand" and col 7=structural_category as "associated_transcript",
     # which corrupted the monoexon UJC — every monoexon got a unique, unshareable hash.)
-    clas_df = pd.read_csv(input_classfile, sep = "\t", usecols = [0, 1, 2, 3, 4, 7, 11], dtype = "str")
+    header = pd.read_csv(input_classfile, sep = "\t", nrows = 0).columns
+    clas_df = _read_text_columns(input_classfile, [header[i] for i in (0, 1, 2, 3, 4, 7, 11)])
     clas_df.columns = ["isoform", "chr", "start", "end", "strand", "structural_category", "associated_transcript"]
-    ujc_df = pd.read_csv(f"{outputPathPrefix}tmp_UJC.txt", sep = "\t", names = ["isoform", "jxn_string"], dtype = "str")
+    ujc_df = _read_text_columns(f"{outputPathPrefix}tmp_UJC.txt", ["isoform", "jxn_string"],
+                                header = False)
 
-    merged_df = pd.merge(clas_df, ujc_df, on = "isoform", how = "left")
+    # Each read has one junction chain: its chain is looked up by position, which gives the
+    # table of the left merge (classification order, NaN without chain) without its join
+    chain_isoforms = pd.Index(ujc_df["isoform"])
+    if chain_isoforms.is_unique:
+        positions = chain_isoforms.get_indexer(clas_df["isoform"])
+        found = positions >= 0
+        jxn_string = np.full(len(clas_df), np.nan, dtype = object)
+        jxn_string[found] = ujc_df["jxn_string"].to_numpy(dtype = object)[positions[found]]
+        merged_df = clas_df.assign(jxn_string = jxn_string)
+    else:
+        merged_df = pd.merge(clas_df, ujc_df, on = "isoform", how = "left")
 
     return merged_df
 

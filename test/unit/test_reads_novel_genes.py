@@ -6,11 +6,13 @@ genic_intron reads of all the samples are grouped into novel genes by exon
 overlap (novel_gene_loci), and make_UJC_hash writes the gene name and one
 monoexon UJC per novel gene to the reads classification of every sample.
 It also checks that the QC files of each sample are removed once they are
-no longer read, unless --keep_intermediates is given.
+no longer read, unless --keep_intermediates is given, and that the
+junction chains are joined to the classification as the merge did, also
+when the tables are read in several blocks.
 
-Version: 1.2
+Version: 1.4
 Author: Adrian Berenguer-Agustí (I2SysBio-CSIC)
-Date: 2026-12-09
+Date: 2026-12-10
 """
 import os
 import sys
@@ -22,7 +24,10 @@ import pandas as pd
 main_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, main_path)
 
-from sqanti3_reads import (make_UJC_hash, novel_gene_loci,
+import pytest
+
+import sqanti3_reads
+from sqanti3_reads import (_read_ujc_chains, make_UJC_hash, novel_gene_loci,
                            remove_qc_intermediates)
 
 # Columns of the classification up to associated_transcript, as SQANTI3-QC
@@ -210,3 +215,60 @@ class TestRemoveQcIntermediates:
 
         assert sorted(os.listdir(tmp_path)) == sorted(keep)
         assert os.listdir(tmp_path / "logs") == ["file.txt"]
+
+
+def _reference_ujc_chains(prefix: str) -> pd.DataFrame:
+    """Join the classification and the chains as _read_ujc_chains did
+    before (C parser and left merge).
+
+    Args:
+        prefix: Prefix of the classification and of the tmp_UJC file.
+
+    Returns:
+        The joined table.
+    """
+    clas_df = pd.read_csv(f"{prefix}_classification.txt", sep="\t",
+                          usecols=[0, 1, 2, 3, 4, 7, 11], dtype="str")
+    clas_df.columns = ["isoform", "chr", "start", "end", "strand",
+                       "structural_category", "associated_transcript"]
+    ujc_df = pd.read_csv(f"{prefix}tmp_UJC.txt", sep="\t",
+                         names=["isoform", "jxn_string"], dtype="str")
+    result = pd.merge(clas_df, ujc_df, on="isoform", how="left")
+
+    return result
+
+
+class TestReadUjcChains:
+    """The chains are joined as the left merge joined them."""
+
+    @pytest.mark.parametrize("chains", [
+        "r1\tchr1_+_200_300\nr3\tchr2_-_10_20_40_50\n",
+        "",
+        "r1\tchr1_+_200_300\nr1\tchr1_+_200_301\nr3\tchr2_-_10_20\n"])
+    # 256 bytes read the classification in several blocks, with missing
+    # values in some of them only
+    @pytest.mark.parametrize("block_size", [1 << 20, 256])
+    def test_same_as_merge(self, tmp_path, monkeypatch, chains, block_size):
+        monkeypatch.setattr(sqanti3_reads, "TEXT_READ_BLOCK_SIZE", block_size)
+        prefix = str(tmp_path / "S1")
+        rows = [["r1", "chr1", 100, 400, "+", 300, 2, "full-splice_match",
+                 "x", "x", "G1", "T1"],
+                ["r2", "chr1", 500, 600, "+", 100, 1, "intergenic", "x", "x",
+                 "novelGene_1", "novel"],
+                ["r3", "chr2", 5, 60, "-", 55, 3, "novel_in_catalog", "x",
+                 "x", "G2", "NA"],
+                ["r4", "chrUn_KI270742v1", 7, 90, "+", 83, 1, "genic",
+                 "x", "x", "G3", ""]]
+        # Other values that pandas reads as missing, and a quoted one
+        rows += [[f"r{5 + i}", "chr3", 1, 9, "+", 8, 1, "genic", "x", "x",
+                  "G4", value]
+                 for i, value in enumerate(["nan", "None", "N/A", "null",
+                                            "<NA>", '"T9"', "NA1"])]
+        pd.DataFrame(rows, columns=CLASS_COLUMNS).to_csv(
+            f"{prefix}_classification.txt", sep="\t", index=False,
+            quoting=3)
+        with open(f"{prefix}tmp_UJC.txt", "w") as out:
+            out.write(chains)
+
+        pd.testing.assert_frame_equal(_read_ujc_chains(prefix, prefix),
+                                      _reference_ujc_chains(prefix))
