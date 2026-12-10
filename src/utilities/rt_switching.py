@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 import os, sys, argparse
 from collections import namedtuple, Counter
-from csv import DictReader, DictWriter
+from csv import DictWriter, reader
 
 from Bio import SeqIO
 
@@ -39,32 +39,43 @@ def loadSpliceJunctions(filepath):
     #sj_type_counts = {'known_canonical':0, 'known_non_canonical':0, 'novel_canonical':0, 'novel_non_canonical':0}
     sj_seen_relations = {}
 
-    for rec in DictReader(open(filepath), delimiter='\t'):
-        trans = rec['isoform']
+    # Rows as lists with the column positions taken from the header, instead of one dict
+    # per junction from DictReader: the file has one row per junction of every query.
+    # Blank lines are skipped, as DictReader does
+    rows = reader(open(filepath), delimiter='\t')
+    column = {name: i for i, name in enumerate(next(rows, []))}
+    if column:
+        i_iso, i_num, i_chrom, i_strand, i_start, i_end, i_cat, i_scat, i_ecat, i_canon = (
+            column[name] for name in ('isoform', 'junction_number', 'chrom', 'strand',
+                                      'genomic_start_coord', 'genomic_end_coord',
+                                      'junction_category', 'start_site_category',
+                                      'end_site_category', 'canonical'))
+    for rec in filter(None, rows):
+        trans = rec[i_iso]
         if trans not in sj_dict:
             sj_dict[trans] = []
 
         # check for unique splice junctions, does not make sense to use duplicates
-        sj_pair = (rec['chrom'], rec['strand'], rec['genomic_start_coord'], rec['genomic_end_coord'])
+        sj_pair = (rec[i_chrom], rec[i_strand], rec[i_start], rec[i_end])
 
         if sj_pair not in sj_seen_relations:
-            sj_seen_relations[sj_pair] = [f"{trans}-{rec['junction_number']}"]
-            assert rec['canonical'] in ('canonical', 'non_canonical')
-            assert rec['junction_category'] in ('novel', 'known')
+            sj_seen_relations[sj_pair] = [f"{trans}-{rec[i_num]}"]
+            assert rec[i_canon] in ('canonical', 'non_canonical')
+            assert rec[i_cat] in ('novel', 'known')
             sj_dict[trans].append(SpliceJunctions(trans,
-                                                chromo=rec['chrom'],
-                                                strand=rec['strand'],
-                                                sjn=rec['junction_number'],
-                                                strpos=int(rec['genomic_start_coord']),
-                                                endpos=int(rec['genomic_end_coord']),
+                                                chromo=rec[i_chrom],
+                                                strand=rec[i_strand],
+                                                sjn=rec[i_num],
+                                                strpos=int(rec[i_start]),
+                                                endpos=int(rec[i_end]),
                                                 transpos=None,  # TODO: fix this later
-                                                category=rec['junction_category'],
-                                                startCat=rec['start_site_category'],
-                                                endCat=rec['end_site_category'],
-                                                type=rec['canonical']))
+                                                category=rec[i_cat],
+                                                startCat=rec[i_scat],
+                                                endCat=rec[i_ecat],
+                                                type=rec[i_canon]))
             #sj_type_counts[rec['junction_category']+'_'+rec['canonical']] += 1
         else:
-            sj_seen_relations[sj_pair].append(f"{trans}-{rec['junction_number']}")
+            sj_seen_relations[sj_pair].append(f"{trans}-{rec[i_num]}")
 
     
     return sj_dict, sj_seen_relations

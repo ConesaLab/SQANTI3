@@ -7,28 +7,61 @@ def calc_overlap(s1, e1, s2, e2):
         s1, e1, s2, e2 = s2, e2, s1, e1
     return max(0, min(e1,e2)-max(s1,s2) + 1) # Wouldn't this need a +1?
 
-def calc_splicesite_agreement(query_exons, ref_exons):
-    """Determines the number of splice sites that agree between query and reference"""
-    q_sites = set(site for exon in query_exons for site in (exon.start, exon.end))
-    return sum(1 for exon in ref_exons for site in (exon.start, exon.end) if site in q_sites)
+def splice_site_set(query_exons):
+    """Set of the exon starts and ends of a query, for calc_splicesite_agreement"""
+    return set(site for exon in query_exons for site in (exon.start, exon.end))
 
-def calc_exon_overlap(query_exons, ref_exons):
-    """Determines the number of bases that overlap between query and reference"""
-    # Interval arithmetic instead of base-by-base sets: the query exons are
-    # merged so a base shared by two of them still counts once
+def calc_splicesite_agreement(query_exons, ref_exons, q_sites=None, ref_record=None):
+    """
+    Determines the number of splice sites that agree between query and reference.
+    q_sites, the splice_site_set of the query, can be given instead of query_exons when the
+    same query is compared with many references, and the reference genePredRecord instead
+    of ref_exons: its exonStarts and exonEnds hold the same coordinates as its exons and are
+    counted without building an object per site.
+    """
+    if q_sites is None:
+        q_sites = splice_site_set(query_exons)
+    if ref_record is not None:
+        agreement = (sum(map(q_sites.__contains__, ref_record.exonStarts))
+                     + sum(map(q_sites.__contains__, ref_record.exonEnds)))
+    else:
+        agreement = sum(1 for exon in ref_exons for site in (exon.start, exon.end) if site in q_sites)
+    return agreement
+
+def merged_exon_ranges(query_exons):
+    """
+    Query exons sorted and merged into disjoint [start, end] ranges, for calc_exon_overlap.
+    Interval arithmetic instead of base-by-base sets: the query exons are merged so a base
+    shared by two of them still counts once.
+    """
     query_ranges = []
     for start, end in sorted((e.start, e.end) for e in query_exons):
         if query_ranges and start <= query_ranges[-1][1]:
             query_ranges[-1][1] = max(query_ranges[-1][1], end)
         else:
             query_ranges.append([start, end])
+    return query_ranges
+
+def calc_exon_overlap(query_exons, ref_exons, query_ranges=None, ref_record=None):
+    """
+    Determines the number of bases that overlap between query and reference.
+    query_ranges, the merged_exon_ranges of the query, can be given instead of query_exons
+    when the same query is compared with many references, and the reference genePredRecord
+    instead of ref_exons (its exonStarts and exonEnds hold the coordinates of its exons).
+    """
+    if query_ranges is None:
+        query_ranges = merged_exon_ranges(query_exons)
+    if ref_record is not None:
+        ref_ranges = sorted(zip(ref_record.exonStarts, ref_record.exonEnds))
+    else:
+        ref_ranges = sorted((e.start, e.end) for e in ref_exons)
     # One sweep over both lists sorted by start instead of every pair: the
     # merged ranges are disjoint, so a range that ends before a reference
     # exon starts cannot overlap any later reference exon either
     overlap = 0
     first = 0
     n_ranges = len(query_ranges)
-    for ref_start, ref_end in sorted((e.start, e.end) for e in ref_exons):
+    for ref_start, ref_end in ref_ranges:
         while first < n_ranges and query_ranges[first][1] <= ref_start:
             first += 1
         i = first

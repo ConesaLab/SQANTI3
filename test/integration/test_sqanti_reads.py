@@ -14,6 +14,9 @@ These tests need the external tools used by the UJC-hashing step
 missing so the suite stays portable.
 """
 import os
+import shutil
+import subprocess
+import sys
 
 import pandas as pd
 import pandas.testing as pdt
@@ -22,6 +25,10 @@ import pytest
 from .conftest import (
     BASELINE_DIR,
     DATA_DIR,
+    GENE_EXPRESSION,
+    REF_GTF,
+    REPO_ROOT,
+    SQANTI_DIRS,
     requires_external_tools,
     run_reads,
 )
@@ -306,3 +313,133 @@ def test_config_overrides_qc_thresholds(tmp_path):
     # Fixture intra-priming is ~19-20%, so every sample now fails that metric.
     for s, m in summary["samples"].items():
         assert m["flags"]["perc_reads_intrapriming"] == "fail", f"{s} not flagged"
+
+
+# Two-step run: the SQANTI3-QC of each sample with --qc_only, then the samples
+# gathered with --sqanti_dirs. The corrected GTFs of the fixture are the reads.
+GENOME = os.path.join(REPO_ROOT, "test", "test_data", "genome",
+                      "genome_test.fasta")
+# (sampleID, file_acc) of the rows of design.csv
+TWO_STEP_SAMPLES = (("SQ_R1", "sqR1"), ("SQ_R2", "sqR2"), ("SQ_R3", "sqR3"))
+# Files that --qc_only leaves in the folder of each sample (the UJC are
+# built from the junctions, so the corrected GTF is not kept)
+QC_ONLY_FILES = ("_classification.txt", "_junctions.txt")
+
+
+def _run_two_step(*arguments):
+    """Run sqanti3_reads.py on the fixture reference with one CPU and chunk.
+
+    With one chunk per sample the QC writes its rows in the same order in
+    every run, so the outputs of different runs can be compared byte by byte.
+    """
+    cmd = [sys.executable, os.path.join(REPO_ROOT, "sqanti3_reads.py"),
+           "--refGTF", REF_GTF, "--prefix", "sqantiReads",
+           "-ge", GENE_EXPRESSION, "--report", "html", "-t", "1", "-n", "1",
+           *[str(argument) for argument in arguments]]
+    return subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+
+
+def _tree_listing(directory):
+    """Relative path and size of every file under directory."""
+    return sorted((os.path.relpath(os.path.join(root, name), directory),
+                   os.path.getsize(os.path.join(root, name)))
+                  for root, _, names in os.walk(directory) for name in names)
+
+
+@pytest.fixture(scope="module")
+def two_step_runs(tmp_path_factory):
+    """Single run, per-sample --qc_only runs + gathering, and a mixed run."""
+    base = tmp_path_factory.mktemp("two_step")
+    raw = base / "raw"
+    raw.mkdir()
+    for sample_id, file_acc in TWO_STEP_SAMPLES:
+        shutil.copy(os.path.join(SQANTI_DIRS, file_acc,
+                                 f"{sample_id}_corrected.gtf"),
+                    raw / f"{file_acc}.gtf")
+    design = os.path.join(DATA_DIR, "design.csv")
+    runs = {"single": _run_two_step("--design", design, "--refFasta", GENOME,
+                                    "--raw_data_dir", raw,
+                                    "--output", base / "single")}
+    for sample_id, file_acc in TWO_STEP_SAMPLES:
+        sample_design = base / f"design_{file_acc}.csv"
+        sample_design.write_text(f"sampleID,file_acc\n{sample_id},{file_acc}\n")
+        runs[file_acc] = _run_two_step("--qc_only", "--design", sample_design,
+                                       "--refFasta", GENOME,
+                                       "--raw_data_dir", raw,
+                                       "--output", base / "qc")
+    qc_listing = _tree_listing(base / "qc")
+    # The gathering run needs no genome, as in FC2R
+    runs["gather"] = _run_two_step("--design", design,
+                                   "--sqanti_dirs", base / "qc",
+                                   "--output", base / "gather")
+    runs["qc_untouched"] = qc_listing == _tree_listing(base / "qc")
+    # Mixed run: the QC of the last sample is not in --sqanti_dirs, so it is
+    # run from its reads
+    for _, file_acc in TWO_STEP_SAMPLES[:-1]:
+        shutil.copytree(base / "qc" / file_acc, base / "qc_partial" / file_acc)
+    runs["mixed"] = _run_two_step("--design", design,
+                                  "--sqanti_dirs", base / "qc_partial",
+                                  "--refFasta", GENOME, "--raw_data_dir", raw,
+                                  "--output", base / "mixed")
+    return base, runs
+
+
+def _same_bytes(path_a, path_b):
+    with open(path_a, "rb") as file_a, open(path_b, "rb") as file_b:
+        return file_a.read() == file_b.read()
+
+
+def test_qc_only_runs_succeed(two_step_runs):
+    _, runs = two_step_runs
+    for name, result in runs.items():
+        if name != "qc_untouched":
+            assert result.returncode == 0, \
+                f"{name}: non-zero exit\nSTDERR:\n{result.stderr}"
+
+
+def test_qc_only_keeps_qc_outputs_only(two_step_runs):
+    """--qc_only leaves the QC outputs that the gathering reads, no tables."""
+    base, runs = two_step_runs
+    for sample_id, file_acc in TWO_STEP_SAMPLES:
+        assert sorted(os.listdir(base / "qc" / file_acc)) == sorted(
+            [f"{sample_id}{suffix}" for suffix in QC_ONLY_FILES] + ["logs"])
+    assert not [name for name in os.listdir(base / "qc")
+                if name.startswith("sqantiReads")]
+    assert runs["qc_untouched"], "the gathering run changed --sqanti_dirs"
+
+
+@pytest.mark.parametrize("run", ["gather", "mixed"])
+def test_two_step_matches_single_run(two_step_runs, run):
+    """Per-sample QC + gathering (or a mixed run) equals a single run."""
+    base, _ = two_step_runs
+    for name in EXPECTED_CSVS:
+        assert _same_bytes(base / "single" / name, base / run / name), name
+    for sample_id, file_acc in TWO_STEP_SAMPLES:
+        name = f"{sample_id}_reads_classification.txt"
+        assert _same_bytes(base / "single" / file_acc / name,
+                           base / run / file_acc / name), name
+    # The junctions are read where the QC wrote them
+    junction_dirs = {"gather": [base / "qc"] * 3,
+                     "mixed": [base / "qc_partial"] * 2 + [base / "mixed"]}
+    for (sample_id, file_acc), qc_dir in zip(TWO_STEP_SAMPLES,
+                                             junction_dirs[run]):
+        name = f"{sample_id}_junctions.txt"
+        assert _same_bytes(base / "single" / file_acc / name,
+                           qc_dir / file_acc / name), name
+
+
+def test_two_step_shares_novel_genes(two_step_runs):
+    """The novel genes are grouped over all the samples when gathering, so a
+    novel gene keeps one name across the samples."""
+    base, _ = two_step_runs
+    samples_per_gene = {}
+    for sample_id, file_acc in TWO_STEP_SAMPLES:
+        table = pd.read_csv(base / "gather" / file_acc
+                            / f"{sample_id}_reads_classification.txt",
+                            sep="\t", usecols=["associated_gene"])
+        genes = table["associated_gene"].dropna()
+        for gene in set(genes[genes.str.startswith("novelGene")]):
+            samples_per_gene[gene] = samples_per_gene.get(gene, 0) + 1
+    assert samples_per_gene, "no novel genes in the gathered samples"
+    assert max(samples_per_gene.values()) > 1, \
+        "no novel gene shared by two samples"

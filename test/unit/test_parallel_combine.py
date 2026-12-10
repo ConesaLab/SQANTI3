@@ -42,6 +42,14 @@ def test_concat_tables_skips_missing_files(tmp_path):
     assert concat_tables([str(tmp_path / "0.txt"), t2], str(out)) == 1
     assert out.read_text() == "isoform\tvalue\nPB.2.1\t2\n"
 
+def test_concat_tables_removes_inputs(tmp_path):
+    t1 = write(tmp_path / "0.txt", "isoform\tvalue\nPB.1.1\t1\n")
+    t2 = write(tmp_path / "1.txt", "isoform\tvalue\nPB.2.1\t2\n")
+    out = tmp_path / "combined.txt"
+    assert concat_tables([t1, str(tmp_path / "2.txt"), t2], str(out), remove_inputs=True) == 2
+    assert out.read_text() == "isoform\tvalue\nPB.1.1\t1\nPB.2.1\t2\n"
+    assert not os.path.exists(t1) and not os.path.exists(t2)
+
 def test_concat_tables_no_inputs_writes_nothing(tmp_path):
     out = tmp_path / "combined.txt"
     assert concat_tables([str(tmp_path / "0.txt"), str(tmp_path / "1.txt")], str(out)) == 0
@@ -104,3 +112,45 @@ def test_split_gzipped_like_plain(tmp_path, name, chunks):
     gz_chunks = chunk_ids(split_fasta_input(str(gz), str(tmp_path / "gz"), chunks))
     assert len(plain_chunks) > 1
     assert gz_chunks == plain_chunks
+
+# split_input_run on a GTF
+
+def gtf_line(feature, start, end, tid):
+    return (f"chr1\tBambu\t{feature}\t{start}\t{end}\t.\t+\t.\t"
+            f"gene_id \"G{tid}\"; transcript_id \"T{tid}\";\n")
+
+def split_gtf(tmp_path, monkeypatch, content, chunks):
+    """Split a GTF as split_input_run does, without running the chunks."""
+    from types import SimpleNamespace
+    from src import parallel
+    monkeypatch.setattr(parallel, "run_workers", lambda *a, **k: None)
+    gtf = write(tmp_path / "in.gtf", content)
+    args = SimpleNamespace(isoforms=gtf, chunks=chunks, fasta=False, aligned=False, cpus=chunks,
+                           output="out")
+    dirs = parallel.split_input_run(args, str(tmp_path / "splits") + "/")
+    result = [(tmp_path / "splits" / d / f"in.gtf.split{d.rstrip('/').split('/')[-1]}").read_text()
+              for d in dirs]
+
+    return result
+
+def test_split_gtf_keeps_interleaved_transcript_in_one_chunk(tmp_path, monkeypatch):
+    # Bambu writes the exons by position: T1 has exons after the lines of T2 and T3
+    content = (gtf_line("transcript", 100, 900, 1) + gtf_line("exon", 100, 200, 1)
+               + gtf_line("transcript", 300, 400, 2) + gtf_line("exon", 300, 400, 2)
+               + gtf_line("transcript", 500, 600, 3) + gtf_line("exon", 500, 600, 3)
+               + gtf_line("exon", 800, 900, 1))
+    chunks = split_gtf(tmp_path, monkeypatch, content, 3)
+
+    assert len(chunks) > 1
+    with_t1 = [c for c in chunks if 'transcript_id "T1"' in c]
+    assert len(with_t1) == 1
+    assert with_t1[0].count('transcript_id "T1"') == 3
+    assert sorted("".join(chunks).splitlines()) == sorted(content.splitlines())
+
+def test_split_gtf_grouped_transcripts_split_at_transcript_lines(tmp_path, monkeypatch):
+    content = "".join(gtf_line("transcript", 100 * i, 100 * i + 50, i)
+                      + gtf_line("exon", 100 * i, 100 * i + 50, i) for i in range(1, 5))
+    chunks = split_gtf(tmp_path, monkeypatch, content, 2)
+
+    lines = content.splitlines(keepends=True)
+    assert chunks == ["".join(lines[:4]), "".join(lines[4:])]

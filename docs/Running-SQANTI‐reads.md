@@ -33,11 +33,11 @@ Only **sampleID** and **file_acc** are required. `sampleID` is the label used fo
 
 then run with `--factor platform`. The extra columns are optional and only used when you name one via `--factor`; if you omit `--factor`, all samples are shown together.
 
-To run SQANTI-reads in _fast_ mode, you must first, run SQANTI3-QC on all your samples individually (great opportunity for you to parallelize this using your system's slurm, gnu parallel or your favourite parallelization method). Using the parameter ```-d/--sqanti_dirs```, you can give sqanti3_reads.py the path to the parent directory where all the SQANTI3-QC output directories are stored.
+To run SQANTI-reads in _fast_ mode, you must first, run SQANTI3-QC on all your samples individually (great opportunity for you to parallelize this using your system's slurm, gnu parallel or your favourite parallelization method). Using the parameter ```-d/--sqanti_dirs```, you can give sqanti3_reads.py the path to the parent directory where all the SQANTI3-QC output directories are stored. SQANTI-reads itself can make these directories, one sample per job, with `--qc_only` (see [Running SQANTI-reads in two steps](#running-sqanti-reads-in-two-steps-per-sample-qc-and-gathering)).
 
 We recommend using _fast_ mode, this ensures you can easily parallelize your work and have more control over mapping parameters. The usual reads pre-processing pipelines for ONT and PacBio to run SQANTI-reads include:  
 - For ONT: Running pychopper to strand the reads, remove primers and polyA tails.  
-- For PacBio: Running lima and refine from IsoSeq pipeline, and ```bamtools convert -format fastq -in fl.bam``` to transform PacBio FL bams into fastq files for mapping.  
+- For PacBio: Running lima and refine from IsoSeq pipeline. The resulting unaligned FL BAM files can be given to SQANTI3-QC and SQANTI-reads as they are, with no need to convert them to FASTQ.  
 - Common next steps: mapping with minimap2, transforming to gtf using spliced_bam2gff and running SQANTI3-QC.
 
 **Directory layout SQANTI-reads expects.** Under the `--sqanti_dirs` folder, each sample's SQANTI3-QC output must live in a sub-directory named exactly as its `file_acc`, and the files inside must be prefixed with that sample's `sampleID`. For the first design row (`wtc11_PBcDNA` / `ENCFF003QZT`):
@@ -46,8 +46,7 @@ We recommend using _fast_ mode, this ensures you can easily parallelize your wor
 <sqanti_dirs>/                            # the folder you pass to --sqanti_dirs
 └── ENCFF003QZT/                          # = file_acc  (one sub-dir per sample)
     ├── wtc11_PBcDNA_classification.txt   # = {sampleID}_classification.txt
-    ├── wtc11_PBcDNA_junctions.txt        # = {sampleID}_junctions.txt
-    └── wtc11_PBcDNA_corrected.gtf        # = {sampleID}_corrected.gtf
+    └── wtc11_PBcDNA_junctions.txt        # = {sampleID}_junctions.txt
 ```
 
 You control these two names in the SQANTI3-QC run: `-d ./ENCFF003QZT` sets the sub-directory (= `file_acc`) and `-o wtc11_PBcDNA` sets the file prefix (= `sampleID`). Making these match your design file is the most common thing to get wrong — if a run reports missing classification/junction files, check that the sub-directory name and file prefix line up with the `file_acc` and `sampleID` columns.
@@ -63,11 +62,14 @@ python sqanti3_reads.py --design design.csv --refGTF hg38.ensGene.gtf --sqanti_d
 ```
   
 ### SQANTI-reads (minimum) _simple_ mode.  
-In the _simple_ mode, SQANTI-reads takes as (minimum) input a design CSV file with a column **sampleID** that includes the names of the samples (as we want them to be represented in the output), and a column **file_acc** with the name of the FASTQ or GTF/GFF files. It also requires the reference genome fasta, and reference annotation gtf.
+In the _simple_ mode, SQANTI-reads takes as (minimum) input a design CSV file with a column **sampleID** that includes the names of the samples (as we want them to be represented in the output), and a column **file_acc** with the name of the FASTQ, BAM/SAM or GTF/GFF files. It also requires the reference genome fasta, and reference annotation gtf.
 
-When running in _simple_ mode, it will call SQANTI3-QC pipeline sequentially for each sample to:  
-- If FASTQ files were inputted, call SQANTI3-QC and first map using minimap2 (by default, but can be changed to uLTRA), and second transform to GTF for isoform classification.  
+When running in _simple_ mode, it will call SQANTI3-QC pipeline for each sample to:  
+- If FASTQ files (plain or gzipped) or unaligned BAM files (such as PacBio FL BAMs, without `@SQ` header lines) were inputted, call SQANTI3-QC and first map using minimap2 (by default, but can be changed to uLTRA; the minimap2 options can be changed with `--minimap2_preset` and `--minimap2_args`, e.g. `--minimap2_args='-ub'` for ONT reads of unknown orientation, see [minimap2 options](Running-SQANTI3-Quality-Control.md)), and second transform to GTF for isoform classification.  
+- If BAM/SAM files with the reads already aligned to the genome were inputted, call SQANTI3-QC with them instead of mapping (see [BAM/SAM input](Running-SQANTI3-Quality-Control.md)). If a sample has both a BAM/SAM and a FASTQ file, the BAM/SAM is used. The strand of each read is taken as set by `--strand_source` (default `tag`: the `ts` tag of minimap2 `-ax splice`).
 - If GTF files were inputted, it will call SQANTI3-QC directly for isoform classification.  
+
+`-t/--cpus` is the CPU budget of the whole run, limited to the CPUs the process may use (for example, its SLURM allocation or the CPUs a workflow manager gives the task). By default (`-j auto`) as many samples as CPUs run at the same time, up to the number of samples, and each gets an equal share of the budget; with `-n auto` (default) each sample is split in as many chunks as CPUs it gets, so that the CPUs are used even when there are fewer samples than CPUs. A number given to `-j` caps the samples at once, and a number given to `-n` sets the chunks of every sample. A new sample starts only while the memory in use (that of the job, when it has a limit) stays below 85 %. On Linux, the genome is read and the reference annotation parsed once for all the samples, which share them in memory. The per-sample SQANTI3-QC report is not made, since the SQANTI-reads report covers all the samples. When two or more samples are aligned with minimap2, the genome index is built only once, in the output directory, shared by all of them and removed at the end; a prebuilt index can be given with `--minimap2_index`.
   
 Once the SQANTI3-QC pipeline is run within SQANTI-reads, it will automatically fill two columns in the design CSV file, **classification_file** and **junction_file**. These columns will include the names of the files generated for each **sampleID**. Each of these generated classification and junction files, will be stored within one sub-directory per sample, named as the **file_acc**. Next, it will calculate all the SQANTI-reads metrics. Finally, it will generate the plots and tables summarizing the metrics results.
 
@@ -86,9 +88,33 @@ Example run:
 python sqanti3_reads.py --design design.csv --refGTF hg38.ensGene.gtf --refFasta hg38.fa
 ```
 
-Fastq files are named {file_acc}\*.fastq (e.g. ENCFF003QZT_PB.fastq) and are stored in the current directory.
+Fastq files are named {file_acc}\*.fastq, {file_acc}\*.fq or the same with `.gz` (e.g. ENCFF003QZT_PB.fastq.gz), BAM/SAM files {file_acc}\*.bam or {file_acc}\*.sam, and they are stored in the current directory (or in `--raw_data_dir`).
 
 As in _fast_ mode, you can add extra design columns (e.g. `platform`, `age`) and pass `--factor <column>` to facet the plots, and `--report {pdf,html,both}` to choose the report format.
+
+### Running SQANTI-reads in two steps: per-sample QC and gathering
+
+A run of the _simple_ mode makes the SQANTI3-QC of all the samples in a single job, which needs enough memory for the samples that run at the same time and starts again from scratch if one of them fails. With many or large samples, the work can be split in two steps instead:
+
+1. **Per-sample QC** (`--qc_only`): one run per sample (or per group of samples), each one a separate job of your cluster or workflow manager. It runs the SQANTI3-QC of the samples of its design file, as the _simple_ mode does, and leaves in `<output>/<file_acc>/` only what the second step reads: `{sampleID}_classification.txt`, `{sampleID}_junctions.txt`, `{sampleID}_alignment_summary.txt` and the `logs` folder (everything, with `--keep_intermediates`). It does not compute the UJC hashes, tables or plots, so their options are ignored. It needs `--refFasta`, and it cannot be combined with `--sqanti_dirs`.
+2. **Gathering** (`--sqanti_dirs`): one run over all the samples, which is the _fast_ mode with the folders written by the first step. It groups the novel genes of all the samples (a novel gene gets the same name in every sample), computes the UJC hashes and makes the tables, plots and report. It does not need `--refFasta` and does not change the files in `--sqanti_dirs`.
+
+Before anything is processed, the gathering run checks that every sample of the design has its classification and junctions in `--sqanti_dirs` (with `--skip_hash`, its reads classification and junctions), and reports all the samples with missing files in a single error. A sample whose files are missing has its QC run in the gathering run instead, as in _simple_ mode, when its reads are in `--raw_data_dir` and `--refFasta` is given; a line in the log says so.
+
+The output is the same as that of a single _simple_ run of all the samples. The order of the rows of the classification and junction files depends on the number of chunks of the QC of each sample (`-n`), so it can differ from a single run that splits the samples in a different number of chunks; the rows themselves are the same.
+
+Example with three samples, the per-sample runs in the same output folder:
+```
+# step 1: one job per sample, each with a design file of one row
+python sqanti3_reads.py --qc_only --design design_S1.csv --refGTF hg38.ensGene.gtf --refFasta hg38.fa --raw_data_dir reads/ --output qc/ -t 4
+python sqanti3_reads.py --qc_only --design design_S2.csv --refGTF hg38.ensGene.gtf --refFasta hg38.fa --raw_data_dir reads/ --output qc/ -t 4
+python sqanti3_reads.py --qc_only --design design_S3.csv --refGTF hg38.ensGene.gtf --refFasta hg38.fa --raw_data_dir reads/ --output qc/ -t 4
+
+# step 2: once all of them have finished, gather the samples of design.csv
+python sqanti3_reads.py --design design.csv --refGTF hg38.ensGene.gtf --sqanti_dirs qc/ --output results/ --report both
+```
+
+Each per-sample run of the example writes its own folder `qc/<file_acc>/`. Runs in separate output folders also work, as long as `--sqanti_dirs` then points at a folder with one sub-folder (or a link to it) per `file_acc`.
 
 ## Getting ready
 
@@ -109,11 +135,15 @@ The SQANTI-reads script accepts the following arguments:
 ```
 usage: sqanti3_reads.py [-h] [--refFasta REFFASTA] --refGTF REFGTF -de
                         INDESIGN [-i INPUT_DIR] [-p PREFIX] [-d SQANTI_DIRS]
-                        [-o OUTPUT] [--report {pdf,html,both}]
+                        [--qc_only] [-o OUTPUT] [--report {pdf,html,both}]
                         [--config CONFIG] [--all_tables] [--pca_tables]
                         [--min_ref_len MIN_REF_LEN] [-ge ANNOTEXP]
                         [-je JXNEXP] [-pc PERCCOV] [-pj PERCMAXJXN]
-                        [--aligner_choice {minimap2,uLTRA}] [-s SITES]
+                        [--aligner_choice {minimap2,uLTRA}]
+                        [--minimap2_preset {splice,splice:hq}]
+                        [--minimap2_args MINIMAP2_ARGS]
+                        [--minimap2_index MINIMAP2_INDEX]
+                        [--strand_source {tag,flag}] [-s SITES]
                         [--skip_hash] [-f INFACTOR] [-fl FACTORLVL]
                         [--skip_plots] [-t CPUS] [-n CHUNKS] [-j JOBS]
                         [--force_id_ignore] [--verbose] [-v]
@@ -142,9 +172,22 @@ Input/Output options:
                         SQANTI-reads output filename prefix. Default:
                         sqantiReads
   -d SQANTI_DIRS, --sqanti_dirs SQANTI_DIRS
-                        Directory containing existing SQANTI3 output folders.
-                        Use this to skip re-running QC and proceed directly to
-                        aggregation.
+                        Directory containing existing SQANTI3 output folders
+                        (e.g. those of --qc_only runs). Use this to skip
+                        re-running QC and proceed directly to aggregation.
+                        Every sample must have its classification and
+                        junctions there (the reads classification and
+                        junctions with --skip_hash),
+                        unless its reads are in --raw_data_dir and --refFasta
+                        is given, in which case its QC is run.
+  --qc_only             Run only the SQANTI3-QC of each sample of the design
+                        and keep its classification and junctions in the
+                        output directory, without UJC hashing, tables or
+                        plots (their options are ignored). Gather
+                        the samples afterwards with --sqanti_dirs pointing at
+                        that directory, so that each sample can be a separate
+                        job. Requires --refFasta; not allowed with
+                        --sqanti_dirs
   -o OUTPUT, --output OUTPUT
                         Directory for output sqanti_reads files (plots,
                         tables, design file). Default: Directory where the
@@ -179,6 +222,30 @@ Filtering options:
 Analysis options:
   --aligner_choice {minimap2,uLTRA}
                         Default: minimap2
+  --minimap2_preset {splice,splice:hq}
+                        minimap2 preset given to SQANTI3-QC: 'splice' for
+                        noisy long reads (ONT, PacBio CLR), 'splice:hq' for
+                        accurate ones (PacBio HiFi/CCS). Default: splice
+  --minimap2_args MINIMAP2_ARGS
+                        Extra minimap2 arguments given to SQANTI3-QC, added
+                        after the default ones (--secondary=no -C5 -uf -G
+                        2000000) so they can change them, e.g.
+                        --minimap2_args='-ub --junc-bed introns.bed' for reads
+                        of unknown orientation and annotated introns. Write it
+                        with '=' and quotes, as the value starts with '-'. -t,
+                        -o, -d, -x, -c and --paf-no-hit are not allowed
+  --minimap2_index MINIMAP2_INDEX
+                        minimap2 index (.mmi) of --refFasta, built with the
+                        same preset and arguments (e.g. minimap2 -x splice -d
+                        genome.mmi genome.fa), shared by the samples to align.
+                        Without it, the index is built once in the output
+                        directory when two or more samples are aligned, and
+                        removed at the end. Default: None
+  --strand_source {tag,flag}
+                        Strand given to each aligned read in SQANTI3-QC: 'tag'
+                        uses the transcript strand tag (ts from minimap2, XS
+                        from other aligners) and the SAM flag when there is no
+                        tag; 'flag' always uses the SAM flag. Default: tag
   -s SITES, --sites SITES
                         Set of splice sites to be considered as canonical
                         (comma-separated list of splice sites). Default:
@@ -197,15 +264,20 @@ Visualization options:
   --skip_plots          Skip the plotting step
 
 Performance options:
-  -t CPUS, --cpus CPUS  Number of threads used during alignment by aligners.
-                        Default: 10
+  -t CPUS, --cpus CPUS  Number of CPUs of the whole run, limited to those the
+                        process may use (e.g. its SLURM allocation). They are
+                        shared among the samples processed at the same time
+                        and the chunks of each sample. Default: 10
   -n CHUNKS, --chunks CHUNKS
-                        Number of chunks to split SQANTI3 analysis in for
-                        speed up. Default: 1
-  -j JOBS, --jobs JOBS  Number of samples to process in parallel (UJC hashing,
-                        and per-sample SQANTI3-QC in simple mode). Note: each
-                        parallel QC job still uses --cpus alignment threads, so
-                        peak cores ~= jobs*cpus. Default: 1 (serial)
+                        Number of chunks to split the SQANTI3-QC of each
+                        sample in. auto: as many as CPUs the sample gets, so
+                        that all the CPUs are used when there are fewer
+                        samples than CPUs. Default: auto
+  -j JOBS, --jobs JOBS  Maximum number of samples processed at the same time
+                        (per-sample SQANTI3-QC and UJC hashing). auto: as many
+                        as CPUs, up to the number of samples. A new sample
+                        starts only while memory use stays below 85%. Default:
+                        auto
 
 Optional arguments:
   --verbose             If verbose is run, it will print all steps, by default
@@ -222,8 +294,10 @@ The following output files are generated after running it:
 ### Modified input files
 
 New reads_classification.txt files will be generated, including all columns from the original files plus two additional columns:
-- jxn_string: includes the unique junction chain string as ```chromosome_strand_junction1_junction2_junctionN```. Monoexons are coded as ```chromosome_strand_monoexon_readID```.
+- jxn_string: includes the unique junction chain string as ```chromosome_strand_junction1_junction2_junctionN```. Monoexons matching a reference transcript are coded as ```chromosome_strand_monoexon_transcript_category```, monoexons of a novel gene as ```chromosome_strand_monoexon_gene_category```, and other novel monoexons by their span, ```chromosome_strand_start_end_monoexon_category```.
 - jxnHash: includes the hashing of the jxn_string for easier work in next steps.
+
+SQANTI3 names every intergenic or genic_intron read as its own novel gene (`novelGene_N`). In the reads_classification files, these reads are instead grouped into novel genes: two reads belong to the same gene when their exons overlap by at least 1 bp on the same chromosome and strand, directly or through other reads, pooling the reads of all the samples. The `associated_gene` of these reads becomes ```novelGene_chromosome_strand_start_end```, the outermost exon bounds of the gene, so the same novel gene has the same name in every sample and all its monoexonic reads are one UJC. The names depend on the samples of the run.
 
 The design file will be modified to include all initial columns (e.g. sampleID, file_acc, platform, age, sex) and two additional columns:
 
@@ -234,7 +308,7 @@ The design file will be modified to include all initial columns (e.g. sampleID, 
 
 - sqantiReads_cv.csv: Provides metrics on the coefficient of variation of reference junctions, per sample.
 - sqantiReads_gene_counts.csv: Provides the number of reads in each structural category, per gene, per sample.
-- sqantiReads_length_summary.csv: Provides the number and percentage of reads in length categories per sample.
+- sqantiReads_length_summary.csv: Provides the number and percentage of reads in length categories per sample, and the alignment summary of each sample: all its reads (`input_reads`), those with a primary alignment (`aligned_reads`), the % of all reads that did not align (`perc_reads_unaligned`), and, over the aligned reads, the % split into supplementary (chimeric) alignments (`perc_reads_supplementary`), the % with mapping quality 0 (`perc_reads_mapq0`, reads that align equally well elsewhere) and the median gap-compressed identity to the genome (`median_identity`, %, where an insertion or deletion counts as one difference whatever its length, as cramino reports it). Every other percentage of the report is over the aligned reads, so these columns are the only place where a sample with few aligned reads shows up. They come from the `{sampleID}_alignment_summary.txt` that SQANTI-reads asks the SQANTI3-QC of each sample to write; QC folders made by running `sqanti3_qc.py` directly do not have it, and the columns are then empty.
 - sqantiReads_ujc_counts.csv: Provides a list of junction strings in each sample and the number of reads in each sample associated with each junction string.
 - sqantiReads_gene_classification.csv: For genes with coverage meeting a user defined threshold (-ge), provides the annotation category of each gene.
 - sqantiReads_putative_novel_transcripts.csv: Provides metrics on NIC and NNC UJCs and flags putative novel transcripts.
@@ -282,7 +356,7 @@ The report format is controlled by `--report {pdf,html,both}` (default `pdf`):
 - **`html`** — `sqantiReads_report.html`: a single **self-contained, interactive** report (Plotly, works offline — no browser plugins or internet needed). It opens with a **Summary & QC-flags** panel (per-sample metrics with pass/warn/fail badges) and then interactive versions of the QC figures (hover for values, zoom, toggle samples in the legend), ending with the under-annotation section. No PDF is written in this mode.
 - **`both`** — writes both `sqantiReads_report.pdf` and `sqantiReads_report.html`.
 
-When an HTML report is produced (`html` or `both`), a machine-readable **`sqantiReads_qc_summary.json`** is also written, with per-sample metrics and QC flags for pipeline integration. When the cohort has enough samples (`sample_scorecard.min_samples`, default 4), it also carries a **cohort-relative sample-outlier scorecard**: each read-QC metric is turned into a robust z-score against the cohort (median / MAD across samples), and a sample is flagged when it diverges from its peers on several metrics at once. The scorecard is dataset-agnostic — it uses no absolute cut-offs, so it stays quiet when all samples agree and is skipped (with a stated reason) below `min_samples`. Both reports render it as a heatmap (positive / red = worse than peers). The metrics it draws on span read length, structural composition (%ISM, ISM fragment fraction, composition drift), junction quality (novel-junction burden, novel non-canonical burden, splice-site imprecision, depth-normalised junction yield), read-end completeness (5'/3'), the artefact rates (RT-switching, intra-priming), and — when the corresponding evidence was supplied to SQANTI3 — the orthogonal-support fractions (`perc_within_cage`, `perc_within_polya`, `perc_jxn_SR_supported`); any metric whose source column was not computed is silently dropped.
+When an HTML report is produced (`html` or `both`), a machine-readable **`sqantiReads_qc_summary.json`** is also written, with per-sample metrics and QC flags for pipeline integration. When the cohort has enough samples (`sample_scorecard.min_samples`, default 4), it also carries a **cohort-relative sample-outlier scorecard**: each read-QC metric is turned into a robust z-score against the cohort (median / MAD across samples), and a sample is flagged when it diverges from its peers on several metrics at once. The scorecard is dataset-agnostic — it uses no absolute cut-offs, so it stays quiet when all samples agree and is skipped (with a stated reason) below `min_samples`. Both reports render it as a heatmap (positive / red = worse than peers). The metrics it draws on span read length, structural composition (%ISM, ISM fragment fraction, composition drift), junction quality (novel-junction burden, novel non-canonical burden, splice-site imprecision, depth-normalised junction yield), read-end completeness (5'/3'), the artefact rates (RT-switching, intra-priming), the alignment summary (`perc_reads_unaligned`, `perc_reads_supplementary`, `median_identity`), and — when the corresponding evidence was supplied to SQANTI3 — the orthogonal-support fractions (`perc_within_cage`, `perc_within_polya`, `perc_jxn_SR_supported`); any metric whose source column was not computed is silently dropped.
 
 The **Sample similarity (PCA)** view projects the samples onto their first principal components computed from this **same per-sample metric matrix** (plus transcript divergency), after dropping constant or absent metrics — so the PCA and the scorecard reflect one shared set of QC dimensions. Samples that sit close together have similar overall QC profiles, and the accompanying **PCA-loadings** panel shows which metrics drive each component. It needs ≥ 2 samples.
 
@@ -307,7 +381,7 @@ When the matching evidence was supplied to SQANTI3, a set of **orthogonal-suppor
 
 ### Configurable thresholds
 
-`--config my_config.yaml` overrides the built-in cut-offs; any omitted value keeps its default, so a run without `--config` is unchanged. Overridable keys include the per-sample **QC-flag thresholds** (`qc_flags`, driving the pass/warn/fail panel and `qc_summary.json`), the **intra-priming** `%A`-downstream cut-off (`intrapriming_perc_A_cutoff`, default 60), and the **PCA** cumulative-variance cut-off (`pca_cumulative_variance`, default 0.85). The splice-site fuzziness and completeness analyses add the **`jxn_offset_window`** (bp half-width for the offset spectrum / precision profile, default 15) and **`completeness_window`** (bp within which a read end counts as complete, default 50). The transcript-divergency section adds **`transcript_divergency.min_gene_reads`** (default 10) — the minimum FSM+NIC+NNC reads a gene needs to enter the per-gene TD calculation, below which TD is too noisy to be meaningful. Two additional artefact/quality flags are configurable in `qc_flags`: **`perc_novel_noncanonical_jxn`** (novel non-canonical junctions as % of all junctions; warn 2 / fail 5) has an absolute threshold because it targets a genuine artefact class, whereas the ISM fragment fraction is deliberately *not* thresholded (it is a shape signal, scored only cohort-relatively). The cohort-relative outlier detector is configured under **`sample_scorecard`** — its z-score warn/fail thresholds (`z_warn` 2.5 / `z_fail` 3.5), how many divergent metrics trip the overall flag (`min_metrics_warn` / `min_metrics_fail`), the minimum cohort size (`min_samples`, default 4), and the `metrics` map (each metric plus whether high or low values are worse). Example:
+`--config my_config.yaml` overrides the built-in cut-offs; any omitted value keeps its default, so a run without `--config` is unchanged. Overridable keys include the per-sample **QC-flag thresholds** (`qc_flags`, driving the pass/warn/fail panel and `qc_summary.json`), the **intra-priming** `%A`-downstream cut-off (`intrapriming_perc_A_cutoff`, default 60), and the **PCA** cumulative-variance cut-off (`pca_cumulative_variance`, default 0.85). The splice-site fuzziness and completeness analyses add the **`jxn_offset_window`** (bp half-width for the offset spectrum / precision profile, default 15) and **`completeness_window`** (bp within which a read end counts as complete, default 50). The transcript-divergency section adds **`transcript_divergency.min_gene_reads`** (default 10) — the minimum FSM+NIC+NNC reads a gene needs to enter the per-gene TD calculation, below which TD is too noisy to be meaningful. Two additional artefact/quality flags are configurable in `qc_flags`: **`perc_novel_noncanonical_jxn`** (novel non-canonical junctions as % of all junctions; warn 2 / fail 5) has an absolute threshold because it targets a genuine artefact class, and so does **`perc_reads_unaligned`** (reads that did not align, as % of all the reads; warn 20 / fail 40, lenient because a draft genome also raises it), whereas the ISM fragment fraction is deliberately *not* thresholded (it is a shape signal, scored only cohort-relatively). The cohort-relative outlier detector is configured under **`sample_scorecard`** — its z-score warn/fail thresholds (`z_warn` 2.5 / `z_fail` 3.5), how many divergent metrics trip the overall flag (`min_metrics_warn` / `min_metrics_fail`), the minimum cohort size (`min_samples`, default 4), and the `metrics` map (each metric plus whether high or low values are worse). Example:
 
 ```yaml
 qc_flags:

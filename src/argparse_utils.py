@@ -1,10 +1,10 @@
 import os, sys, json
 import gzip
 
-from src.commands import GFFREAD_PROG, run_command
-from src.helpers import find_isoform_id_collisions
+from src.commands import GFFREAD_PROG, run_command, split_minimap2_args
+from src.helpers import find_isoform_id_collisions, has_reference_sequences, is_alignment_file
 from src.module_logging import qc_logger, filter_logger, rescue_logger
-from src.parsers import read_counts_design, check_counts_design, count_file_samples
+from src.parsers import read_counts_design, check_counts_design, count_file_samples, find_reference_cache
 from src.utilities.rescue.evidence_check import target_count_rules, check_design_for_rules
 
 def valid_file(filename,logger):
@@ -156,15 +156,48 @@ def contains_gene_name(filepath):
 def qc_args_validation(args):
     # Required arguments
     valid_file(args.isoforms,qc_logger)
+    # Sequences already aligned to the genome (BAM/SAM) are used as they are, instead of aligning them.
+    # A BAM/SAM without genome sequences in its header holds unaligned reads (e.g. PacBio), which are
+    # aligned like a FASTA/FASTQ file
+    alignment_input = is_alignment_file(args.isoforms)
+    args.aligned = alignment_input and has_reference_sequences(args.isoforms)
     if args.isoforms.endswith('.gtf') or args.isoforms.endswith('.gff'):
         args.fasta = False
+    elif args.aligned:
+        if args.fasta:
+            qc_logger.warning("--fasta is ignored: the input isoforms are already aligned (BAM/SAM).")
+        if args.aligner_choice != 'minimap2':
+            qc_logger.warning(f"--aligner_choice {args.aligner_choice} is ignored: the input isoforms "
+                              f"are already aligned (BAM/SAM).")
+        args.fasta = False
+    elif alignment_input:
+        qc_logger.info(f"{args.isoforms} has no reference sequences in its header (@SQ lines): "
+                       f"its reads are taken as unaligned and aligned with {args.aligner_choice}.")
+        args.fasta = True
     elif valid_fasta(args.isoforms,qc_logger,allow_gz=True):
         args.fasta = True
     else:
-        qc_logger.error("Input isoforms must be in GTF, FASTA, or FASTQ format. Abort!")
+        qc_logger.error("Input isoforms must be in GTF, FASTA, FASTQ, BAM or SAM format. Abort!")
         sys.exit(1)
     if args.fasta:
         valid_unique_ids(args.isoforms, qc_logger)
+
+    # The minimap2 options are only used when minimap2 aligns the isoforms
+    try:
+        split_minimap2_args(args.minimap2_args)
+    except ValueError as e:
+        qc_logger.error(f"{e}. Abort!")
+        sys.exit(1)
+    custom_minimap2 = [option for option, value, default in
+                       (("--minimap2_preset", args.minimap2_preset, "splice"),
+                        ("--minimap2_args", args.minimap2_args, ""),
+                        ("--minimap2_index", args.minimap2_index, None))
+                       if value != default]
+    if custom_minimap2 and not (args.fasta and args.aligner_choice == 'minimap2'):
+        qc_logger.warning(f"{', '.join(custom_minimap2)} ignored: the input isoforms are not aligned "
+                          f"with minimap2.")
+    elif args.minimap2_index is not None:
+        valid_file(args.minimap2_index, qc_logger)
 
     valid_fasta(args.refFasta,qc_logger)
 
@@ -206,7 +239,12 @@ def qc_args_validation(args):
     valid_dir(args.dir,qc_logger)
     # After valid_dir: a GFF reference is converted into the output directory
     args.refGTF_input = args.refGTF # the parameters file records what the user gave, not the converted GTF
-    args.refGTF = valid_gtf(args.refGTF,qc_logger,args.dir)
+    # A reference GTF already parsed into a cache was checked by the run that wrote it
+    if (args.refGTF.endswith('.gtf') and os.path.isfile(args.refGTF)
+            and find_reference_cache(args.refGTF, args.dir, args.genename, args.isoAnnotLite) is not None):
+        qc_logger.info(f"Reference GTF {args.refGTF} has a valid cache; skipping its format check.")
+    else:
+        args.refGTF = valid_gtf(args.refGTF,qc_logger,args.dir)
     
     # FL counts given
     if args.fl_count is not None:
@@ -239,7 +277,7 @@ def qc_args_validation(args):
         if args.orf_input is None:
             qc_logger.warning("Currently if --is_fusion is used, no ORFs will be predicted. Supply --orf_input if you want ORF to run!")
             args.skipORF = True
-        if args.fasta:
+        if args.fasta or args.aligned:
             qc_logger.error("If --is_fusion is on, must supply GTF as input")
             sys.exit(1)
     # Expression checks TODO: Improve this checks
@@ -252,6 +290,18 @@ def qc_args_validation(args):
     # FL count file check
     if args.fl_count is not None:
         valid_abundance_file(args.fl_count,qc_logger)
+    # Classification only: the steps that need the junctions file, the corrected FASTA or a report
+    if args.classification_only:
+        incompatible = [option for option, value in (("--include_ORF", args.include_ORF),
+                                                     ("--isoAnnotLite", args.isoAnnotLite),
+                                                     ("--tusco", args.tusco))
+                        if value]
+        if incompatible:
+            qc_logger.error(f"--classification_only cannot be used with {', '.join(incompatible)}.")
+            sys.exit(1)
+        if args.report != 'skip':
+            qc_logger.info("--classification_only: the report is skipped.")
+            args.report = 'skip'
     # Output prefix checks
     if args.output is None:
         args.output = os.path.splitext(os.path.basename(args.isoforms))[0]

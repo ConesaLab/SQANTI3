@@ -1,26 +1,608 @@
 import os
 import sys
 import glob
+import io
+import itertools
+import mmap
+import pickle
 import re
 import csv
+import shutil
+import struct
+import subprocess
+import tempfile
+
+from array import array
 
 import numpy as np
 import pandas as pd
 
 from collections import defaultdict
+from collections.abc import Mapping
 from bx.intervals.intersection import IntervalTree
 from statistics import mean
 from Bio import SeqIO
+from Bio.Seq import Seq
+from Bio.SeqRecord import SeqRecord
 
 from src.utilities.cupcake.sequence.STAR import STARJunctionReader
 from src.utilities.cupcake.io.GFF import collapseGFFReader
 
 from src.config import EXP_KALLISTO_HEADERS, EXP_RSEM_HEADERS, seqid_fusion
-from src.qc_classes import genePredReader, myQueryProteins
+from src.qc_classes import genePredReader, genePredRecord, myQueryProteins
 from src.utils import mergeDict, flatten
 from src.module_logging import qc_logger
 from src.commands import run_command
 #from src.commands import GTF2GENEPRED_PROG
+
+
+class IndexedFastaRecord(object):
+    """
+    One sequence of an IndexedGenome, used like the Bio SeqRecord it replaces:
+    len(record), record.name, record.seq[a:b] (a Bio Seq) and record[a:b] (a SeqRecord).
+    The bases are read from the mapped file only when a slice is asked for.
+    """
+    __slots__ = ('genome', 'name', 'length')
+
+    def __init__(self, genome, name, length):
+        self.genome = genome
+        self.name = name
+        self.length = length
+
+    def __len__(self):
+        return self.length
+
+    @property
+    def id(self):
+        return self.name
+
+    @property
+    def seq(self):
+        return _IndexedFastaSeq(self)
+
+    def __getitem__(self, key):
+        return SeqRecord(self.seq[key], id=self.name, name=self.name)
+
+
+class _IndexedFastaSeq(object):
+    """Lazy sequence of an IndexedFastaRecord: slicing it returns a Bio Seq."""
+    __slots__ = ('record',)
+
+    def __init__(self, record):
+        self.record = record
+
+    def __len__(self):
+        return self.record.length
+
+    def __getitem__(self, key):
+        record = self.record
+        if isinstance(key, slice):
+            return Seq(record.genome.fetch(record.name, key))
+        # A single base, as Bio Seq returns it (a one-letter str)
+        return record.genome.fetch(record.name, slice(key, key + 1 if key != -1 else None))
+
+
+class IndexedGenome(Mapping):
+    """
+    Genome FASTA read through its samtools .fai index and a read-only memory map, in place of
+    a dict of chromosome --> SeqRecord with the whole genome in memory. Only the windows that
+    SQANTI3 looks at (splice sites, the bases around the TSS and TTS, RT-switching repeats) are
+    read, so the genome no longer takes about one byte of memory per base, and forked chunk
+    workers share the mapped pages instead of copying them.
+    """
+
+    def __init__(self, fasta, fai):
+        self.fasta = fasta
+        # name --> (length, offset of the first base, bases per line, bytes per line)
+        self.index = {}
+        with open(fai) as handle:
+            for line in handle:
+                name, length, offset, line_bases, line_bytes = line.rstrip('\n').split('\t')[:5]
+                self.index[name] = (int(length), int(offset), int(line_bases), int(line_bytes))
+        self._map = None
+
+    def _mapped(self):
+        # Opened on first use, so the object can be pickled by a non-fork start method
+        if self._map is None:
+            with open(self.fasta, 'rb') as handle:
+                self._map = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+        return self._map
+
+    def __getstate__(self):
+        return {'fasta': self.fasta, 'index': self.index, '_map': None}
+
+    def __getitem__(self, name):
+        return IndexedFastaRecord(self, name, self.index[name][0])
+
+    def __iter__(self):
+        return iter(self.index)
+
+    def __len__(self):
+        return len(self.index)
+
+    def fetch(self, name, window):
+        """
+        Bases of a sequence in a slice, with the same meaning as slicing a Python str
+        (negative or out-of-range ends included).
+
+        :param name: sequence name
+        :param window: slice of 0-based positions
+        :return: str with the bases, in the case they have in the FASTA file
+        """
+        length, offset, line_bases, line_bytes = self.index[name]
+        start, stop, step = window.indices(length)
+        if stop <= start:
+            return ''
+        first = offset + (start // line_bases) * line_bytes + start % line_bases
+        last = offset + ((stop - 1) // line_bases) * line_bytes + (stop - 1) % line_bases
+        bases = self._mapped()[first:last + 1].replace(b'\n', b'').replace(b'\r', b'')
+        return bases.decode('ascii')[::step]
+
+
+def read_genome(fasta, out_dir, logger=qc_logger):
+    """
+    Open the genome FASTA for SQANTI3: an IndexedGenome when the file has, or can be given,
+    a samtools .fai index; otherwise (a compressed FASTA, lines of uneven length, repeated
+    names...) the whole genome is read into a dict of name --> SeqRecord, as before.
+
+    A missing or outdated index is built with samtools faidx next to the FASTA, or in out_dir
+    when the FASTA folder cannot be written.
+
+    :param fasta: path to the genome FASTA
+    :param out_dir: folder for an index that cannot be written next to the FASTA
+    :return: dict-like of sequence name --> record (len(), .seq slicing and record slicing)
+    """
+    from src.commands import SAMTOOLS_PROG
+
+    logger.info(f"Reading genome fasta {fasta}")
+    genome = None
+    fai = None
+    if not fasta.endswith('.gz'):
+        candidates = [fasta + '.fai', os.path.join(out_dir, os.path.basename(fasta) + '.fai')]
+        fasta_time = os.path.getmtime(fasta)
+        fai = next((path for path in candidates
+                    if os.path.exists(path) and os.path.getmtime(path) >= fasta_time), None)
+        for path in candidates:
+            if fai is None:
+                try:
+                    result = subprocess.run([SAMTOOLS_PROG, 'faidx', fasta, '--fai-idx', path],
+                                            capture_output=True, text=True)
+                except FileNotFoundError:
+                    result = None
+                if result is not None and result.returncode == 0:
+                    fai = path
+                    logger.info(f"Genome index written to {path}")
+    if fai is not None:
+        genome = IndexedGenome(fasta, fai)
+    else:
+        logger.warning(f"Could not index {fasta} with samtools faidx; reading the whole genome into memory.")
+        genome = dict((r.name, r) for r in SeqIO.parse(open(fasta), 'fasta'))
+    return genome
+
+
+# Version of the layout of the reference cache files; change it whenever what is stored changes
+REF_CACHE_FORMAT = 3
+# Suffix of the reference cache files, written next to the reference GTF (or in the output folder)
+REF_CACHE_SUFFIX = '.sqanti3_cache'
+# Last bytes of a reference cache: the offset of its index, a little-endian 64-bit integer
+REF_CACHE_TRAILER = struct.Struct('<q')
+# Largest read asked of os.pread at once (1 GiB)
+PREAD_MAX_BYTES = 1 << 30
+# Size of the pieces in which the genePred is copied out of the cache (8 MiB)
+COPY_PIECE_BYTES = 8 << 20
+
+
+def reference_cache_key(annot, gene_name, isoAnnot):
+    """
+    What a reference cache must have been made from to be used: the same GTF file (path, size
+    and modification time), the same gtfToGenePred options and the same cache layout.
+    """
+    stat = os.stat(annot)
+    return {'format': REF_CACHE_FORMAT, 'gtf': os.path.realpath(annot), 'size': stat.st_size,
+            'mtime_ns': stat.st_mtime_ns, 'gene_name_as_name2': bool(gene_name or isoAnnot)}
+
+
+def reference_cache_paths(annot, out_dir):
+    """Places of the reference cache, by preference: next to the GTF, then in out_dir."""
+    return [annot + REF_CACHE_SUFFIX,
+            os.path.join(out_dir, os.path.basename(annot) + REF_CACHE_SUFFIX)]
+
+
+def find_reference_cache(annot, out_dir, gene_name=False, isoAnnot=False):
+    """
+    Path of a reference cache that was made from this GTF with these options, or None.
+    Only the key at the start of each file is read.
+
+    Security note: the cache is a pickle, so it must not come from an untrusted source; a
+    pickle written by someone else can run code when it is loaded.
+    """
+    key = reference_cache_key(annot, gene_name, isoAnnot)
+    found = None
+    for path in reference_cache_paths(annot, out_dir):
+        if found is None and os.path.exists(path):
+            try:
+                with open(path, 'rb') as handle:
+                    if pickle.load(handle) == key:
+                        found = path
+            except (OSError, EOFError, pickle.UnpicklingError, AttributeError, ImportError):
+                pass
+    return found
+
+
+def read_exactly(fd: int, length: int, offset: int) -> bytes:
+    """
+    Read length bytes of an open file from offset with os.pread, which does not move the
+    file offset: processes forked after the file was opened can read it at the same time.
+
+    :param fd: file descriptor
+    :param length: number of bytes to read
+    :param offset: position of the first byte
+    :return: the bytes read
+    :raises EOFError: if the file ends before length bytes
+    """
+    pieces = []
+    remaining = length
+    position = offset
+    piece = b'start'
+    while remaining > 0 and piece:
+        piece = os.pread(fd, min(remaining, PREAD_MAX_BYTES), position)
+        pieces.append(piece)
+        remaining -= len(piece)
+        position += len(piece)
+    if remaining > 0:
+        raise EOFError(f"File ended {remaining} bytes before the expected end")
+    result = b''.join(pieces)
+
+    return result
+
+
+def build_reference_dicts(references: list) -> tuple[dict, dict, dict, dict, dict]:
+    """
+    Build the structures used to classify the queries from reference genePred records.
+
+    :param references: genePredRecord objects of the reference, in file order
+    :return: refs_1exon_by_chr and refs_exons_by_chr (chromosome -> IntervalTree of
+             single-exon and multi-exon references), junctions_by_chr (chromosome -> donors,
+             acceptors, donor-acceptor pairs by strand and their IntervalTree),
+             junctions_by_gene (gene -> set of junctions) and known_5_3_by_gene
+             (gene -> sets of known transcript begins and ends)
+    """
+    ## parse reference annotation
+    # 1. ignore all miRNAs (< 200 bp)
+    # 2. separately store single exon and multi-exon references
+    refs_1exon_by_chr = defaultdict(lambda: IntervalTree()) #IntervalTree is used to efficiently hangle genomic intervals
+    refs_exons_by_chr = defaultdict(lambda: IntervalTree())
+    # store donors as the exon end (1-based) and acceptor as the exon start (0-based)
+    # will convert the sets to sorted list later
+    junctions_by_chr = defaultdict(lambda: {'donors': set(),
+                                            'acceptors': set(),
+                                            'da_pairs': {'+': set(), '-': set()}})
+    # dict of gene name --> set of junctions (don't need to record chromosome)
+    junctions_by_gene = defaultdict(lambda: set())
+    # dict of gene name --> list of known begins and ends (begin always < end, regardless of strand)
+    known_5_3_by_gene = defaultdict(lambda: {'begin':set(), 'end': set()})
+
+    for r in references:
+        known_5_3_by_gene[r.gene]['begin'].add(r.txStart)
+        known_5_3_by_gene[r.gene]['end'].add(r.txEnd)
+        if r.exonCount == 1:
+            refs_1exon_by_chr[r.chrom].insert(r.txStart, r.txEnd, r)
+        else:
+            refs_exons_by_chr[r.chrom].insert(r.txStart, r.txEnd, r)
+            # only store junctions for multi-exon transcripts
+            for d, a in r.junctions:
+                junctions_by_chr[r.chrom]['donors'].add(d)
+                junctions_by_chr[r.chrom]['acceptors'].add(a)
+                junctions_by_chr[r.chrom]['da_pairs'][r.strand].add((d,a))
+                junctions_by_gene[r.gene].add((d,a))
+
+    # convert the content of junctions_by_chr to sorted list
+    # This uses dictionary to iterate over the chromosomes, keeping the keys, but sorting the values
+    junctions_by_chr = {
+        k: {
+            key: sorted(list(value)) if key != 'da_pairs' else {
+                strand: sorted(list(pairs)) for strand, pairs in value.items()
+            }
+            for key, value in v.items()
+        }
+        for k, v in junctions_by_chr.items()
+    }
+
+    # TODO: Find a more efficient way to fix this
+    for chr in junctions_by_chr.keys():
+        junctions_by_chr[chr]['da_tree'] = IntervalTree()
+        for strand in junctions_by_chr[chr]['da_pairs'].keys():
+            for junction in junctions_by_chr[chr]['da_pairs'][strand]:
+                junctions_by_chr[chr]['da_tree'].insert(junction[0], junction[1], (*junction,strand))
+    result = (dict(refs_1exon_by_chr), dict(refs_exons_by_chr), dict(junctions_by_chr),
+              dict(junctions_by_gene), dict(known_5_3_by_gene))
+
+    return result
+
+
+def reference_sections(references: list) -> dict[str, tuple[list, dict, dict]]:
+    """
+    Split the reference records by chromosome for the reference cache.
+
+    Each gene keeps its junctions and transcript ends over the whole annotation, as lists in
+    the order in which build_reference_dicts first adds them to its sets: adding them again in
+    that order makes sets that iterate in the same order, so a chromosome classified from its
+    section gives the same result as with the whole annotation.
+
+    :param references: genePredRecord objects of the reference, in file order
+    :return: chromosome -> (its records in file order, gene -> junction list for the genes with
+             a multi-exon reference, gene -> (begin list, end list)), chromosomes in order of
+             first appearance
+    """
+    records_by_chrom = {}
+    gene_junctions = {}
+    gene_begins = {}
+    gene_ends = {}
+    # Dicts with None values keep the first-insertion order of a set
+    for r in references:
+        records_by_chrom.setdefault(r.chrom, []).append(r)
+        gene_begins.setdefault(r.gene, {})[r.txStart] = None
+        gene_ends.setdefault(r.gene, {})[r.txEnd] = None
+        if r.exonCount != 1:
+            for d, a in r.junctions:
+                gene_junctions.setdefault(r.gene, {})[(d, a)] = None
+    result = {}
+    for chrom, records in records_by_chrom.items():
+        genes = dict.fromkeys(r.gene for r in records)
+        result[chrom] = (records,
+                         {gene: list(gene_junctions[gene]) for gene in genes if gene in gene_junctions},
+                         {gene: (list(gene_begins[gene]), list(gene_ends[gene])) for gene in genes})
+
+    return result
+
+
+def chromosome_reference(chrom: str, section: tuple[list, dict, dict]) -> tuple[dict, dict, dict, dict, dict]:
+    """
+    The structures of build_reference_dicts for one chromosome, from its cache section.
+
+    :param chrom: chromosome name
+    :param section: (records, gene junctions, gene ends) made by reference_sections
+    :return: the five dicts of build_reference_dicts with only this chromosome and its genes;
+             the gene sets hold the genes' junctions and ends over the whole annotation
+    """
+    records, gene_junctions, gene_ends = section
+    refs_1exon_by_chr, refs_exons_by_chr, junctions_by_chr, _, _ = build_reference_dicts(records)
+    # Sets filled one element at a time in the stored order, as build_reference_dicts does
+    junctions_by_gene = {}
+    for gene, junctions in gene_junctions.items():
+        junctions_by_gene[gene] = set()
+        for junction in junctions:
+            junctions_by_gene[gene].add(junction)
+    known_5_3_by_gene = {}
+    for gene, (begins, ends) in gene_ends.items():
+        known_5_3_by_gene[gene] = {'begin': set(), 'end': set()}
+        for begin in begins:
+            known_5_3_by_gene[gene]['begin'].add(begin)
+        for end in ends:
+            known_5_3_by_gene[gene]['end'].add(end)
+    result = (refs_1exon_by_chr, refs_exons_by_chr, junctions_by_chr, junctions_by_gene,
+              known_5_3_by_gene)
+
+    return result
+
+
+class CachedReference(object):
+    """
+    Reference annotation read from its cache one chromosome at a time.
+
+    After its key, the cache holds the genePred text of the reference, one pickled section per
+    chromosome (see reference_sections), an index of where they are and, in its last 8 bytes,
+    the offset of that index. The file is opened when the object is made and read with
+    os.pread: forked workers share the descriptor without sharing a file offset, and the file
+    can be removed afterwards (a cache written in a temporary folder).
+    """
+    def __init__(self, path: str) -> None:
+        """
+        :param path: reference cache file
+        :raises OSError, EOFError, pickle.UnpicklingError, struct.error: if it cannot be read
+        """
+        self.path = path
+        self.fd = os.open(path, os.O_RDONLY)
+        size = os.fstat(self.fd).st_size
+        trailer = read_exactly(self.fd, REF_CACHE_TRAILER.size, size - REF_CACHE_TRAILER.size)
+        index_offset = REF_CACHE_TRAILER.unpack(trailer)[0]
+        self.index = pickle.loads(read_exactly(self.fd, size - REF_CACHE_TRAILER.size - index_offset,
+                                               index_offset))
+
+    @property
+    def chromosomes(self) -> list[str]:
+        """Chromosomes with reference transcripts, in order of first appearance."""
+        result = list(self.index['chromosomes'])
+
+        return result
+
+    def write_genepred(self, path: str) -> None:
+        """
+        Write the genePred of the reference, 8 MiB at a time.
+
+        :param path: output genePred file
+        """
+        offset, length = self.index['genepred']
+        with open(path, 'wb') as handle:
+            for start in range(offset, offset + length, COPY_PIECE_BYTES):
+                handle.write(read_exactly(self.fd, min(COPY_PIECE_BYTES, offset + length - start), start))
+
+    def records(self) -> list:
+        """
+        All the reference records in file order, read from the genePred text as genePredReader
+        reads a file (up to its first empty line).
+
+        :return: list of genePredRecord
+        """
+        offset, length = self.index['genepred']
+        text = io.StringIO(read_exactly(self.fd, length, offset).decode(), newline=None)
+        result = [genePredRecord.from_line(line)
+                  for line in itertools.takewhile(lambda line: line.strip(), text)]
+
+        return result
+
+    def load(self, chrom: str) -> tuple[dict, dict, dict, dict, dict]:
+        """
+        The reference structures of one chromosome (see chromosome_reference).
+
+        :param chrom: chromosome name
+        :return: the five dicts, empty for a chromosome without reference transcripts
+        """
+        result = ({}, {}, {}, {}, {})
+        if chrom in self.index['chromosomes']:
+            offset, length = self.index['chromosomes'][chrom]
+            result = chromosome_reference(chrom, pickle.loads(read_exactly(self.fd, length, offset)))
+
+        return result
+
+
+class InMemoryReference(object):
+    """
+    Reference annotation parsed in memory, handed out by chromosome like CachedReference.
+    Used when no cache could be written.
+    """
+    def __init__(self, references: list) -> None:
+        """
+        :param references: genePredRecord objects of the reference, in file order
+        """
+        self.dicts = build_reference_dicts(references)
+        self.genes_by_chrom = {}
+        for r in references:
+            self.genes_by_chrom.setdefault(r.chrom, {})[r.gene] = None
+
+    @property
+    def chromosomes(self) -> list[str]:
+        """Chromosomes with reference transcripts, in order of first appearance."""
+        result = list(self.genes_by_chrom)
+
+        return result
+
+    def load(self, chrom: str) -> tuple[dict, dict, dict, dict, dict]:
+        """
+        The reference structures of one chromosome: the same objects as for the whole
+        annotation, restricted to this chromosome and its genes.
+
+        :param chrom: chromosome name
+        :return: the five dicts, empty for a chromosome without reference transcripts
+        """
+        refs_1exon_by_chr, refs_exons_by_chr, junctions_by_chr, junctions_by_gene, \
+            known_5_3_by_gene = self.dicts
+        genes = self.genes_by_chrom.get(chrom, {})
+        result = ({chrom: refs_1exon_by_chr[chrom]} if chrom in refs_1exon_by_chr else {},
+                  {chrom: refs_exons_by_chr[chrom]} if chrom in refs_exons_by_chr else {},
+                  {chrom: junctions_by_chr[chrom]} if chrom in junctions_by_chr else {},
+                  {gene: junctions_by_gene[gene] for gene in genes if gene in junctions_by_gene},
+                  {gene: known_5_3_by_gene[gene] for gene in genes})
+
+        return result
+
+
+def load_reference_cache(annot, out_dir, gene_name, isoAnnot, logger=qc_logger):
+    """
+    Open the reference cache made from this GTF with these options.
+
+    :return: CachedReference, or None without a valid cache
+    """
+    path = find_reference_cache(annot, out_dir, gene_name, isoAnnot)
+    cached = None
+    if path is not None:
+        try:
+            cached = CachedReference(path)
+            logger.info(f"Reference annotation read from its cache {path}")
+        except (OSError, EOFError, pickle.UnpicklingError, AttributeError, ImportError,
+                struct.error) as error:
+            logger.warning(f"Could not read the reference cache {path} ({error}); parsing the GTF.")
+    return cached
+
+
+def write_reference_cache(handle, key: dict, genepred: str, references: list) -> None:
+    """
+    Write a reference cache (layout in CachedReference) to an open binary file.
+
+    :param handle: binary file open for writing, at its start
+    :param key: reference_cache_key of the GTF
+    :param genepred: genePred file converted from the GTF
+    :param references: its genePredRecord objects, in file order
+    """
+    pickle.dump(key, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    index = {'chromosomes': {}}
+    start = handle.tell()
+    with open(genepred, 'rb') as text:
+        shutil.copyfileobj(text, handle)
+    index['genepred'] = (start, handle.tell() - start)
+    for chrom, section in reference_sections(references).items():
+        start = handle.tell()
+        pickle.dump(section, handle, protocol=pickle.HIGHEST_PROTOCOL)
+        index['chromosomes'][chrom] = (start, handle.tell() - start)
+    index_offset = handle.tell()
+    pickle.dump(index, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    handle.write(REF_CACHE_TRAILER.pack(index_offset))
+
+
+def save_reference_cache(annot, out_dir, gene_name, isoAnnot, genepred, references, logger=qc_logger):
+    """
+    Write the reference cache next to the GTF, or in out_dir when the GTF folder cannot be
+    written. The file is written under a temporary name and then renamed, so a run reading
+    the cache never sees half a file.
+
+    :return: path of the cache written, or None
+    """
+    key = reference_cache_key(annot, gene_name, isoAnnot)
+    saved = None
+    for path in reference_cache_paths(annot, out_dir):
+        if saved is None:
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile('wb', dir=os.path.dirname(os.path.abspath(path)),
+                                                 prefix='.sqanti3_cache_', delete=False) as handle:
+                    temporary = handle.name
+                    write_reference_cache(handle, key, genepred, references)
+                os.replace(temporary, path)
+                saved = path
+            except OSError as error:
+                logger.warning(f"Could not write the reference cache {path}: {error}")
+                if temporary is not None and os.path.exists(temporary):
+                    os.remove(temporary)
+    if saved is not None:
+        logger.info(f"Reference annotation cached in {saved} for later runs")
+    return saved
+
+
+def convert_reference(annot, out_dir, referenceFiles, gene_name, isoAnnot, logger=qc_logger):
+    """
+    Read the reference records from the genePred already in out_dir, or convert the GTF to
+    genePred and cache the result.
+
+    :return: (list of genePredRecord in file order, path of the cache written or None)
+    """
+    from src.commands import GTF2GENEPRED_PROG
+
+    saved = None
+    if os.path.exists(referenceFiles):
+        logger.info(f"{referenceFiles} already exists. Using it.")
+        references = list(genePredReader(referenceFiles))
+    else:
+        # gtf to genePred
+        cmd = f"{GTF2GENEPRED_PROG} {annot} {referenceFiles} -genePredExt -allErrors -ignoreGroupsWithoutExons"
+        if gene_name or isoAnnot: #TODO: Discover why this flag was here or isoAnnot:
+            if isoAnnot:
+                qc_logger.warning("IsoAnnotLite needs the reference annotation to have the value 'gene_name' in the attributes column")
+                qc_logger.warning("If the QC report has no genes, double check your reference GTF.")
+            cmd += ' -geneNameAsName2'
+        run_command(cmd,logger, f"{out_dir}/logs/GTF_to_genePred.log", "GTF to genePred conversion")
+        references = list(genePredReader(referenceFiles))
+        # Only a genePred converted here from this GTF is cached: one found in out_dir
+        # may come from another annotation
+        saved = save_reference_cache(annot, out_dir, gene_name, isoAnnot, referenceFiles, references, logger)
+    return references, saved
+
+
+def warn_chromosomes_not_in_genome(ref_chroms, genome_chroms, logger=qc_logger):
+    """Warn about reference chromosomes missing from the genome FASTA."""
+    diff = set(ref_chroms).difference(genome_chroms)
+    if len(diff) > 0:
+        logger.warning(f"Reference annotation contains chromosomes not in genome: {','.join(diff)}\n")
+
 
 def reference_parser(annot,out_dir,out_pref,genome_chroms,gene_name=False,isoAnnot=False,logger=qc_logger):
     """
@@ -40,78 +622,56 @@ def reference_parser(annot,out_dir,out_pref,genome_chroms,gene_name=False,isoAnn
         - refs_exons_by_chr (dict): Dictionary of multi-exon references by chromosome.
         - junctions_by_chr (dict): Dictionary of junctions by chromosome.
         - junctions_by_gene (dict): Dictionary of junctions by gene.
-        - known_5_3_by_gene (dict): Dictionary of known 5' and 3' ends by gene. 
+        - known_5_3_by_gene (dict): Dictionary of known 5' and 3' ends by gene.
     """
-    from src.commands import GTF2GENEPRED_PROG
-
     referenceFiles = os.path.join(out_dir, "refAnnotation_"+out_pref+".genePred")
     logger.info("**** Parsing Reference Transcriptome....")
-    if os.path.exists(referenceFiles):
-        logger.info(f"{referenceFiles} already exists. Using it.")
+    cached = load_reference_cache(annot, out_dir, gene_name, isoAnnot, logger)
+    if cached is not None:
+        # The genePred is still written, as it is an output of the run
+        if not os.path.exists(referenceFiles):
+            cached.write_genepred(referenceFiles)
+        references = cached.records()
+        os.close(cached.fd)
     else:
-        # gtf to genePred
-        cmd = f"{GTF2GENEPRED_PROG} {annot} {referenceFiles} -genePredExt -allErrors -ignoreGroupsWithoutExons"
-        if gene_name or isoAnnot: #TODO: Discover why this flag was here or isoAnnot:
-            if isoAnnot:
-                qc_logger.warning("IsoAnnotLite needs the reference annotation to have the value 'gene_name' in the attributes column")
-                qc_logger.warning("If the QC report has no genes, double check your reference GTF.")
-            cmd += ' -geneNameAsName2'
-        run_command(cmd,logger, f"{out_dir}/logs/GTF_to_genePred.log", "GTF to genePred conversion")
+        references, _ = convert_reference(annot, out_dir, referenceFiles, gene_name, isoAnnot, logger)
 
-    ## parse reference annotation
-    # 1. ignore all miRNAs (< 200 bp)
-    # 2. separately store single exon and multi-exon references
-    refs_1exon_by_chr = defaultdict(lambda: IntervalTree()) #IntervalTree is used to efficiently hangle genomic intervals
-    refs_exons_by_chr = defaultdict(lambda: IntervalTree())
-    # store donors as the exon end (1-based) and acceptor as the exon start (0-based)
-    # will convert the sets to sorted list later
-    junctions_by_chr = defaultdict(lambda: {'donors': set(), 
-                                            'acceptors': set(),
-                                            'da_pairs': {'+': set(), '-': set()}})
-    # dict of gene name --> set of junctions (don't need to record chromosome)
-    junctions_by_gene = defaultdict(lambda: set())
-    # dict of gene name --> list of known begins and ends (begin always < end, regardless of strand)
-    known_5_3_by_gene = defaultdict(lambda: {'begin':set(), 'end': set()})
+    reference = build_reference_dicts(references)
+    # check that all genes' chromosomes are in the genome file
+    warn_chromosomes_not_in_genome(set(reference[0]).union(reference[1]), genome_chroms, logger)
+    return reference
 
-    for r in genePredReader(referenceFiles):
-        known_5_3_by_gene[r.gene]['begin'].add(r.txStart)
-        known_5_3_by_gene[r.gene]['end'].add(r.txEnd)
-        if r.exonCount == 1:
-            refs_1exon_by_chr[r.chrom].insert(r.txStart, r.txEnd, r)
-        else:
-            refs_exons_by_chr[r.chrom].insert(r.txStart, r.txEnd, r)
-            # only store junctions for multi-exon transcripts
-            for d, a in r.junctions:
-                junctions_by_chr[r.chrom]['donors'].add(d)
-                junctions_by_chr[r.chrom]['acceptors'].add(a)
-                junctions_by_chr[r.chrom]['da_pairs'][r.strand].add((d,a))
-                junctions_by_gene[r.gene].add((d,a))
+
+def reference_by_chromosome(annot, out_dir, out_pref, genome_chroms, gene_name=False, isoAnnot=False,
+                            logger=qc_logger):
+    """
+    Parse the reference annotation as reference_parser does, but hand it out one chromosome
+    at a time: from its cache when there is one (only the chromosome being classified is in
+    memory), or from memory when no cache could be written.
+
+    :return: CachedReference or InMemoryReference
+    """
+    referenceFiles = os.path.join(out_dir, "refAnnotation_"+out_pref+".genePred")
+    logger.info("**** Parsing Reference Transcriptome....")
+    reference = load_reference_cache(annot, out_dir, gene_name, isoAnnot, logger)
+    if reference is not None:
+        # The genePred is still written, as it is an output of the run
+        if not os.path.exists(referenceFiles):
+            reference.write_genepred(referenceFiles)
+    else:
+        references, saved = convert_reference(annot, out_dir, referenceFiles, gene_name, isoAnnot, logger)
+        if saved is not None:
+            try:
+                reference = CachedReference(saved)
+            except (OSError, EOFError, pickle.UnpicklingError, struct.error) as error:
+                logger.warning(f"Could not read the reference cache {saved} ({error}); keeping the "
+                               "reference in memory.")
+        if reference is None:
+            reference = InMemoryReference(references)
 
     # check that all genes' chromosomes are in the genome file
-    ref_chroms = set(refs_1exon_by_chr.keys()).union(list(refs_exons_by_chr.keys()))
-    diff = ref_chroms.difference(genome_chroms)
-    if len(diff) > 0:
-        logger.warning(f"Reference annotation contains chromosomes not in genome: {','.join(diff)}\n")
-
-    # convert the content of junctions_by_chr to sorted list
-    # This uses dictionary to iterate over the chromosomes, keeping the keys, but sorting the values
-    junctions_by_chr = {
-        k: {
-            key: sorted(list(value)) if key != 'da_pairs' else {
-                strand: sorted(list(pairs)) for strand, pairs in value.items()
-            }
-            for key, value in v.items()
-        }
-        for k, v in junctions_by_chr.items()
-    }
-    
-    # TODO: Find a more efficient way to fix this
-    for chr in junctions_by_chr.keys():
-        junctions_by_chr[chr]['da_tree'] = IntervalTree()
-        for strand in junctions_by_chr[chr]['da_pairs'].keys():
-            for junction in junctions_by_chr[chr]['da_pairs'][strand]:
-                junctions_by_chr[chr]['da_tree'].insert(junction[0], junction[1], (*junction,strand))
-    return dict(refs_1exon_by_chr), dict(refs_exons_by_chr), dict(junctions_by_chr), dict(junctions_by_gene), dict(known_5_3_by_gene)
+    warn_chromosomes_not_in_genome(reference.chromosomes, genome_chroms, logger)
+    return reference
 
 
 def isoforms_parser(queryFile):
@@ -128,6 +688,48 @@ def isoforms_parser(queryFile):
         isoforms_list[k].sort(key=lambda r: r.txStart)
 
     return isoforms_list
+
+
+def genepred_chromosome_offsets(queryFile: str) -> dict[str, array]:
+    """
+    Where the records of each chromosome start in a genePred file, read as genePredReader
+    reads it (up to the first empty line). Only the offsets are kept, so the records of one
+    chromosome can be read at a time.
+
+    :param queryFile: genePred file
+    :return: chromosome -> byte offsets of its lines, chromosomes in order of first appearance
+    """
+    result = {}
+    with open(queryFile, 'rb') as handle:
+        position = handle.tell()
+        line = handle.readline()
+        while line.strip():
+            chrom = line.strip().split(b'\t')[1].decode()
+            if chrom not in result:
+                result[chrom] = array('q')
+            result[chrom].append(position)
+            position = handle.tell()
+            line = handle.readline()
+
+    return result
+
+
+def isoforms_of_chromosome(queryFile: str, offsets: array) -> list:
+    """
+    The records of one chromosome sorted by start, as isoforms_parser sorts them.
+
+    :param queryFile: genePred file
+    :param offsets: byte offsets of the chromosome lines (genepred_chromosome_offsets)
+    :return: list of genePredRecord
+    """
+    result = []
+    with open(queryFile, 'rb') as handle:
+        for position in offsets:
+            handle.seek(position)
+            result.append(genePredRecord.from_line(handle.readline().decode()))
+    result.sort(key=lambda r: r.txStart)
+
+    return result
 
 
 def STARcov_parser(coverageFiles): # just valid with unstrand-specific RNA-seq protocols.

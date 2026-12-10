@@ -60,6 +60,31 @@ class TestRenameIsoformSeqids:
         assert result_file == str(tmp_path / "isoform_mock.renamed.fasta")
         assert self.renamed_ids(result_file) == ["PB.1.1", "PB.2.1", "PBfusion.3.1"]
 
+    def test_rename_isoform_seqids_fastq_keeps_quality(self, mock_fastq_file, tmp_path):
+        """With keep_quality, a FASTQ input gives a FASTQ with its qualities and the cleaned up IDs."""
+        result_file = rename_isoform_seqids(str(mock_fastq_file), str(tmp_path), keep_quality=True)
+
+        assert result_file == str(tmp_path / "isoform_mock.renamed.fastq")
+        renamed = list(read_fasta_fastq(result_file, with_quality=True))
+        original = list(read_fasta_fastq(str(mock_fastq_file), with_quality=True))
+        assert [title for title, _, _ in renamed] == ["PB.1.1", "PB.2.1", "PBfusion.3.1"]
+        assert [r[1:] for r in renamed] == [r[1:] for r in original]
+
+    def test_rename_isoform_seqids_fasta_with_keep_quality(self, mock_fasta_file, tmp_path):
+        """A FASTA input has no qualities, so the output stays FASTA."""
+        result_file = rename_isoform_seqids(str(mock_fasta_file), str(tmp_path), keep_quality=True)
+
+        assert result_file == str(tmp_path / "isoform_mock.renamed.fasta")
+        assert self.renamed_ids(result_file) == ["PB.1.1", "PB.2.1", "PBfusion.3.1"]
+
+    def test_rename_isoform_seqids_mixed_quality_aborts(self, tmp_path):
+        """A SAM whose first record has qualities and a later one has not cannot be a FASTQ."""
+        sam = tmp_path / "reads.sam"
+        sam.write_text("r1\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n"
+                       "r2\t4\t*\t0\t0\t*\t*\t0\t0\tGGCC\t*\n")
+        with pytest.raises(ValueError, match="r2 has no base qualities"):
+            rename_isoform_seqids(str(sam), str(tmp_path), keep_quality=True)
+
     def test_rename_isoform_seqids_arbitrary_format(self, tmp_path):
         """Test that any ID format is accepted and properly cleaned."""
         arbitrary_fasta = tmp_path / "arbitrary_format.fasta"

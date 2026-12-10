@@ -43,6 +43,13 @@ DEFAULT_CONFIG = {
         # peers is worth inspecting; it is a candidate signal, not a definitive verdict.
         "perc_novel_noncanonical_jxn": {"warn": 2.0, "fail": 5.0, "worse": "high",
                                          "label": "Novel non-canonical junctions (%)"},
+        # Reads that did not align to the genome, over all the reads of the sample
+        # (every other percentage of the report is over the aligned reads only). Many
+        # unaligned reads point to contamination, degradation, adapters left in the
+        # reads or a reference from another species or assembly; a draft genome can
+        # also raise it, hence the lenient defaults.
+        "perc_reads_unaligned": {"warn": 20.0, "fail": 40.0, "worse": "high",
+                                 "label": "Unaligned reads (%)"},
     },
     # A read is counted as intra-primed when %A downstream of its TTS exceeds this.
     "intrapriming_perc_A_cutoff": 60.0,
@@ -123,6 +130,16 @@ DEFAULT_CONFIG = {
             "perc_within_cage": "low",
             "perc_within_polya": "low",
             "perc_jxn_SR_supported": "low",
+            # Alignment summary written by the SQANTI3-QC of each sample: reads that
+            # did not align (over all reads), aligned reads split into supplementary
+            # (chimeric) alignments, and the median gap-compressed identity of the
+            # primary alignments (as cramino reports it). The identity depends on the
+            # platform and the basecaller, so it is scored cohort-relatively only: a
+            # sample with lower identity than its peers was sequenced or basecalled
+            # differently. All three drop out with QC folders from an older SQANTI3.
+            "perc_reads_unaligned": "high",
+            "perc_reads_supplementary": "high",
+            "median_identity": "low",
         },
     },
 }
