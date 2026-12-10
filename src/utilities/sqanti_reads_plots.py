@@ -8,8 +8,9 @@ Created on Mon Apr 15 16:32:18 2024
 
 
 import sys
-import io
 import pandas as pd
+import pyarrow as pa
+import pyarrow.csv as pa_csv
 import argparse
 import os
 import numpy as np
@@ -91,6 +92,10 @@ TEXT_DTYPE = pd.StringDtype("pyarrow")
 REF_GTF_CHUNK_LINES = 500_000
 # Rows of a classification or junction table read at a time (load_sqanti_file)
 LOAD_CHUNK_ROWS = 1_000_000
+# Values that pd.read_csv reads as missing by default (pandas STR_NA_VALUES, as in
+# sqanti3_reads.PANDAS_NA_VALUES), for the tables parsed by pyarrow
+PANDAS_NA_VALUES = ['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan', '1.#IND',
+                    '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None', 'n/a', 'nan', 'null']
 
 # --- Shared plotting constants -------------------------------------------------
 # Colors/orders for the PDF report (render_report_pdf) and the HTML report
@@ -2320,22 +2325,40 @@ def _junction_blocks(jxn_file, col_Lst, dtype_Dct):
     in memory as a whole. Each block is the table load_sqanti_file reads restricted to
     one chromosome: its rows keep their order and their index in the whole table, and
     chromosomes come in order of first appearance. A table without rows is yielded as
-    it is."""
+    it is.
+
+    The rows are parsed by pyarrow, with the missing values, column order and types that
+    load_sqanti_file gives (text columns as TEXT_DTYPE, ``Int64`` columns read as numbers
+    and converted; every column has a 'string' or numeric type in dtype_Dct): the C parser
+    of pandas holds every text value of a block as a Python string before storing it, and
+    with the bytes of the block that was the peak memory of the tables stage (6.5 GB on a
+    chromosome of 7.5 million junctions)."""
     runs = _chromosome_row_runs(jxn_file)
     if not runs:
         yield load_sqanti_file(jxn_file, col_Lst, dtype_Dct)
     else:
-        read_dtypes, int_cols = _sqanti_read_dtypes(dtype_Dct)
+        _, int_cols = _sqanti_read_dtypes(dtype_Dct)
         with open(jxn_file, 'rb') as handle:
-            header = handle.readline()
+            names = handle.readline().rstrip(b'\r\n').decode().split('\t')
+            columns = [col for col in names if col in col_Lst]
+            options = {
+                'read_options': pa_csv.ReadOptions(column_names=names),
+                'parse_options': pa_csv.ParseOptions(delimiter='\t'),
+                'convert_options': pa_csv.ConvertOptions(
+                    include_columns=columns,
+                    column_types={col: (pa.string() if dtype_Dct.get(col) == 'string'
+                                        else pa.float64()) for col in columns},
+                    null_values=PANDAS_NA_VALUES, strings_can_be_null=True)}
             for chrom_runs in runs.values():
-                parts = [header]
+                # Each run is parsed from its own bytes, which are freed once parsed
+                tables = []
                 for start, end, _, _ in chrom_runs:
                     handle.seek(start)
-                    parts.append(handle.read(end - start))
-                block = pd.read_csv(io.BytesIO(b''.join(parts)), sep="\t", usecols=col_Lst,
-                                    dtype=read_dtypes, low_memory=True)
-                del parts
+                    tables.append(pa_csv.read_csv(pa.BufferReader(handle.read(end - start)),
+                                                  **options))
+                block = pa.concat_tables(tables).to_pandas(
+                    types_mapper=lambda pa_type: TEXT_DTYPE if pa_type == pa.string() else None)
+                del tables
                 for col in int_cols:
                     block[col] = block[col].astype('Int64')
                 block.index = np.concatenate([np.arange(first, first + n_rows)
@@ -2460,6 +2483,48 @@ def merge_dfs(df1, df2, column1, column2, how='outer'):
     merged_df = pd.merge(df1, df2_renamed, on=column1, how=how)
 
     return merged_df
+
+
+def merge_ref_genes(class_DF: pd.DataFrame,
+                    ref_DF: pd.DataFrame) -> pd.DataFrame:
+    """Add the columns of the reference gene of each read.
+
+    Gives the same table as a left ``merge_dfs`` of ``ref_DF`` on
+    ``associated_gene`` = ``gene_id``: rows in classification order, a
+    fresh RangeIndex, and missing values (int columns promoted to float64
+    when a read has no reference gene). The merge copied the whole
+    classification to add two columns; here each column of the gene is
+    taken by position and added to ``class_DF``. The merge is still used
+    when a gene is repeated in ``ref_DF`` or a column name is shared.
+
+    Args:
+        class_DF: Classification table with an ``associated_gene`` column.
+            It is modified in place (index and new columns) and returned
+            when the fast path is taken.
+        ref_DF: Reference genes, with a ``gene_id`` column.
+
+    Returns:
+        The classification with the columns of ``ref_DF`` but
+        ``gene_id`` appended.
+    """
+    gene_index = pd.Index(ref_DF['gene_id'])
+    ref_cols = ref_DF.columns.drop('gene_id')
+    if not gene_index.is_unique or ref_cols.isin(class_DF.columns).any():
+        result = merge_dfs(class_DF, ref_DF, 'associated_gene', 'gene_id', 'left')
+    else:
+        gene_rows = gene_index.get_indexer(class_DF['associated_gene'])
+        # In place: reset_index would copy the whole table
+        result = class_DF
+        result.index = pd.RangeIndex(len(result))
+        # The merge gives the key the type of gene_id when the two differ (object for
+        # the text columns of the reads, stored by pyarrow)
+        if result['associated_gene'].dtype != ref_DF['gene_id'].dtype:
+            result['associated_gene'] = result['associated_gene'].astype(ref_DF['gene_id'].dtype)
+        for col in ref_cols:
+            result[col] = pd.api.extensions.take(ref_DF[col].to_numpy(), gene_rows,
+                                                 allow_fill=True)
+
+    return result
 
 
 def merge_isoform_counts(class_DF: pd.DataFrame,
@@ -2802,14 +2867,22 @@ def _summarize_subcategory(class_DF, categories, wanted, sampleID, exp_factor, e
     """Per-subcategory read counts for the structural categories in ``wanted``.
 
     Returns an empty frame when none of ``wanted`` occurs in this sample (matches
-    the historical FSM/ISM/NIC-NNC guards)."""
+    the historical FSM/ISM/NIC-NNC guards), or when none of its reads has a
+    subcategory (reads without one are not counted)."""
     df = pd.DataFrame()
     if any(w in categories for w in wanted):
-        df = class_DF[class_DF['structural_category'].isin(wanted)].copy()
-        df['sampleID'] = sampleID
-        df = df.pivot_table(index='sampleID', columns='subcategory',
-                            aggfunc='count', fill_value=0)['isoform'].reset_index()
-        df[exp_factor] = exp_factor_val
+        # Only the reads and their subcategory: a copy of every column of the reads of a
+        # category (most reads are FSM) counted column by column is several GB per sample
+        reads = class_DF.loc[class_DF['structural_category'].isin(wanted),
+                             ['isoform', 'subcategory']]
+        # Without any subcategory the pivot has no column to count and indexing it raised
+        # KeyError, which stopped the whole run for one sample
+        if reads['subcategory'].notna().any():
+            df = reads.copy()
+            df['sampleID'] = sampleID
+            df = df.pivot_table(index='sampleID', columns='subcategory',
+                                aggfunc='count', fill_value=0)['isoform'].reset_index()
+            df[exp_factor] = exp_factor_val
     return df
 
 
@@ -2966,14 +3039,21 @@ def _summarize_jxn_offsets(jxn_DF, sampleID, exp_factor, exp_factor_val, window=
     can = df["canonical"] if "canonical" in df.columns else pd.Series("NA", index=df.index)
 
     plus, minus = df["strand"] == "+", df["strand"] == "-"
+
+    def _sites(site, mask, diff_col):
+        # Only the observations of the strand within the window: building the four parts
+        # whole (four rows per junction) before filtering them was a peak of the stage.
+        # The counts below do not depend on the order of the rows.
+        keep = (mask & (df[diff_col].abs() <= window)).fillna(False).to_numpy(dtype=bool)
+        return pd.DataFrame({"site": site, "offset": df[diff_col][keep], "canonical": can[keep]})
+
     parts = [
-        pd.DataFrame({"site": "donor",    "offset": df["diff_to_Ref_start_site"].where(plus),  "canonical": can}),
-        pd.DataFrame({"site": "acceptor", "offset": df["diff_to_Ref_end_site"].where(plus),    "canonical": can}),
-        pd.DataFrame({"site": "acceptor", "offset": df["diff_to_Ref_start_site"].where(minus), "canonical": can}),
-        pd.DataFrame({"site": "donor",    "offset": df["diff_to_Ref_end_site"].where(minus),   "canonical": can}),
+        _sites("donor", plus, "diff_to_Ref_start_site"),
+        _sites("acceptor", plus, "diff_to_Ref_end_site"),
+        _sites("acceptor", minus, "diff_to_Ref_start_site"),
+        _sites("donor", minus, "diff_to_Ref_end_site"),
     ]
-    long = pd.concat(parts, ignore_index=True).dropna(subset=["offset"])
-    long = long[long["offset"].abs() <= window]
+    long = pd.concat(parts, ignore_index=True)
     if long.empty:
         return pd.DataFrame(columns=cols)
     long["offset"] = long["offset"].astype(int)
@@ -3009,7 +3089,10 @@ def _summarize_site_offsets(jxn_DF, sampleID, exp_factor, exp_factor_val, window
     plus, minus = df["strand"] == "+", df["strand"] == "-"
 
     def _part(site_type, mask, coord_col, diff_col):
-        d = df[mask]
+        # Only the observations of the strand with a reference site within the window,
+        # filtered before the parts are joined (as for _summarize_jxn_offsets)
+        keep = (mask & df[coord_col].notna() & (df[diff_col].abs() <= window))
+        d = df[keep.fillna(False).to_numpy(dtype=bool)]
         return pd.DataFrame({"chrom": d["chrom"], "strand": d["strand"],
                              "ref_coord": d[coord_col] + d[diff_col],
                              "offset": d[diff_col], "site_type": site_type})
@@ -3020,8 +3103,7 @@ def _summarize_site_offsets(jxn_DF, sampleID, exp_factor, exp_factor_val, window
         _part("acceptor", minus, "genomic_start_coord", "diff_to_Ref_start_site"),
         _part("donor", minus, "genomic_end_coord", "diff_to_Ref_end_site"),
     ]
-    long = pd.concat(parts, ignore_index=True).dropna(subset=["ref_coord", "offset"])
-    long = long[long["offset"].abs() <= window]
+    long = pd.concat(parts, ignore_index=True)
     if long.empty:
         return pd.DataFrame(columns=cols)
     # Grouped by the fields of ref_key, which is built once per site and not
@@ -3358,7 +3440,7 @@ def proc_samples(args, design_file, ref):
         #class_DF = load_sqanti_file(class_file, class_cols)
     
         ##Merge in ref DF
-        class_DF = merge_dfs(class_DF, ref_DF, 'associated_gene', 'gene_id', 'left')
+        class_DF = merge_ref_genes(class_DF, ref_DF)
 
         ##Summaries of the junction file, read and summarized one chromosome at a time: it
         ##has several rows per read, and the whole table and the long tables built from it
