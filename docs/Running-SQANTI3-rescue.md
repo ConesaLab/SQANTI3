@@ -94,8 +94,10 @@ SQ3 rescue next tries to find **matches between each rescue target and its same-
 To map candidates, we use the `map-hifi` option in minimap2 and the `-a -x` parameters:
 
 ```
-minimap2 --secondary=yes -ax map-hifi rescue_targets.fasta rescue_candidates.fasta > mapped_rescue.sam
+minimap2 --secondary=yes -N 1000 -ax map-hifi rescue_targets.fasta rescue_candidates.fasta > mapped_rescue.sam
 ```
+
+minimap2 reports five secondary alignments per candidate by default. `-N 1000` raises that limit, so that a candidate with many similar targets (for example, a short ISM in a gene with many annotated transcripts) keeps all its hits.
 
 Finally, all candidate-target pairs obtained during mapping -referred to as **mapping hits**- are obtained from the output SAM file regardless of whether they are primary or secondary alignments. From the SAM file, we extract the alignment score of each hit, which is the number of match scores minus penalties for mismatches, gap opens and gap extensions (for more info, check [minimap2 Github](https://github.com/lh3/minimap2)).
 

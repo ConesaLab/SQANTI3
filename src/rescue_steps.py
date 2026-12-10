@@ -34,7 +34,10 @@ from src.utilities.rescue.evidence_check import (
 )
 from src.utilities.rescue.sq_requant import load_counts
 
-MINIMAP2_RESCUE_OPTS = "--secondary=yes -ax map-hifi"
+# minimap2 reports 5 secondary alignments per candidate by default. Candidates with more targets
+# tied at the best score lost some of them, and which ones depended on the content of the targets
+# FASTA. -N is set high enough to report every hit.
+MINIMAP2_RESCUE_OPTS = "--secondary=yes -N 1000 -ax map-hifi"
 # Rules removed from the JSON file before filtering the reference transcriptome,
 # because they cannot be evaluated on it. A rule is removed when its column is one
 # of these names or starts with one of them followed by "." or "_".
