@@ -16,6 +16,7 @@ sys.path.insert(0, main_path)
 
 from src.utilities.sqanti_reads_plots import (
     _summarize_site_offsets,
+    calc_jxn_cv,
     compute_fuzziness_concordance,
     plot_fuzziness_concordance_page,
 )
@@ -51,6 +52,20 @@ def test_summarizer_empty_safe():
     cols = ["sampleID", "temp_factor", "ref_key", "site_type", "median_offset", "n"]
     assert list(_summarize_site_offsets(None, "S", "temp_factor", 0).columns) == cols
     assert _summarize_site_offsets(pd.DataFrame(), "S", "temp_factor", 0).empty
+
+
+def test_calc_jxn_cv_without_reference_sites():
+    # No junction has a distance to a reference site (reads on unannotated
+    # contigs): no site, instead of an error
+    jxn = pd.DataFrame({
+        "isoform": ["i1", "i2"], "chrom": ["chrUn", "chrUn"], "strand": ["+", "+"],
+        "genomic_start_coord": [1000, 1005], "genomic_end_coord": [2000, 2003],
+        "diff_to_Ref_start_site": pd.array([pd.NA, pd.NA], dtype="Int64"),
+        "diff_to_Ref_end_site": pd.array([pd.NA, pd.NA], dtype="Int64"),
+    })
+    class_df = pd.DataFrame({"isoform": ["i1", "i2"], "associated_gene": ["g1", "g1"]})
+    ref_df = pd.DataFrame({"gene_id": ["g1"]})
+    assert calc_jxn_cv(jxn, class_df, ref_df).empty
 
 
 # ---- compute_fuzziness_concordance ----

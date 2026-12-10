@@ -2588,7 +2588,8 @@ def _site_dispersion(jxnDF, coord_col, diff_col):
     order = np.argsort(site_id, kind='stable')
     values = sites['abs_diff'].to_numpy(dtype='int64')[order].astype(float)
     sizes = dispDF['count'].to_numpy()
-    starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+    # Empty, not [0], when no junction has a site (reduceat would fail)
+    starts = np.cumsum(sizes) - sizes
     means = np.add.reduceat(values, starts) / sizes
     varying = np.flatnonzero((np.minimum.reduceat(values, starts)
                               < np.maximum.reduceat(values, starts))
