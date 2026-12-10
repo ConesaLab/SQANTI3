@@ -75,3 +75,22 @@ def test_needs_corrected_fasta():
     assert needs_corrected_fasta(args(True, short_reads='sr.fofn'))
     assert not needs_corrected_fasta(args(True, short_reads='sr.fofn',
                                           expression='exp.tsv'))
+
+
+def test_junction_rows_reads_only_the_ranges_of_the_group(tmp_path):
+    """Lines of the chosen chromosomes, with universal newlines, as the whole-group read did."""
+    from src.classification_main import junction_rows as rows_of_ranges
+    path = tmp_path / "junctions.txt_tmp"
+    chroms = {'chr1': ['a\t1\r\n', 'b\t2\r\n'], 'chr2': ['c\t3\r\n'], 'chr3': ['d\t4\r\n']}
+    ranges = {}
+    with open(path, 'wb') as handle:
+        for chrom, lines in chroms.items():
+            start = handle.tell()
+            handle.write(''.join(lines).encode())
+            ranges[chrom] = [(start, handle.tell())]
+    group = [ranges['chr1'], ranges['chr3']]
+
+    content = path.read_bytes()
+    expected = list(io.StringIO(b''.join(content[s:e] for r in group for s, e in r).decode(),
+                                newline=None))
+    assert list(rows_of_ranges(str(path), group)) == expected == ['a\t1\n', 'b\t2\n', 'd\t4\n']

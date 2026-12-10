@@ -160,14 +160,24 @@ def finish_isoform_group(isoforms, junctions_file, ranges, fields_junc, ratio_TS
     ## classification summarised the junctions of each isoform)
     result = isoforms
     if ranges:
-        pieces = []
-        with open(junctions_file, 'rb') as handle:
-            for chrom_ranges in ranges:
-                for start, end in chrom_ranges:
-                    handle.seek(start)
-                    pieces.append(handle.read(end - start))
-        # Universal newlines, as the junction table was read with open() before
-        rows = io.StringIO(b''.join(pieces).decode(), newline=None)
+        rows = junction_rows(junctions_file, ranges)
         result = isoforms_junctions(isoforms, DictReader(rows, fieldnames=fields_junc, delimiter='\t'))
 
     return result
+
+
+def junction_rows(junctions_file, ranges):
+    """
+    Yield the lines of the junction table in the given byte ranges, one range in memory at a time
+    (the whole group as one string took about five times its size in the file).
+
+    :param junctions_file: junction table written during the classification
+    :param ranges: byte ranges of the rows of each chromosome, as in finish_isoform_group
+    :return: iterator of lines with universal newlines, as the table was read with open() before
+    """
+    with open(junctions_file, 'rb') as handle:
+        for chrom_ranges in ranges:
+            for start, end in chrom_ranges:
+                handle.seek(start)
+                piece = io.BytesIO(handle.read(end - start))
+                yield from io.TextIOWrapper(piece, encoding='utf-8', newline=None)
