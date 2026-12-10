@@ -14,7 +14,8 @@ def identify_rescue_candidates(classif_df, monoexons='all'):
     
     Args:
         classif_df (pd.DataFrame): The classification data.
-        monoexons (str): 'all' to keep everything, otherwise filters single exons.
+        monoexons (str): 'all' to keep everything, 'fsm' to keep only the mono-exonic
+            candidates that are FSM, otherwise filters single exons.
         
     Returns:
         pd.DataFrame: A subset of classif_df containing only the candidates.
@@ -44,10 +45,32 @@ def identify_rescue_candidates(classif_df, monoexons='all'):
     )
     ism_candidates = classif_df[ism_mask]
 
-    # 4. Merge and Filter Monoexons
-    final_candidates = pd.concat([nic_nnc_candidates, ism_candidates])
+    # 4. Select FSM and ISM artifacts of references that kept an FSM isoform
+    # Automatic rescue skips them because their reference is still represented,
+    # so mapping decides which isoform (or reference) receives them
+    represented_ids = classif_df.loc[
+        (classif_df['structural_category'] == 'full-splice_match') &
+        (classif_df['filter_result'] == 'Isoform'),
+        'associated_transcript'
+    ].unique()
 
-    if monoexons != 'all':
+    represented_mask = (
+        (classif_df['structural_category'].isin(['full-splice_match', 'incomplete-splice_match'])) &
+        (classif_df['filter_result'] == 'Artifact') &
+        (classif_df['associated_transcript'].isin(represented_ids))
+    )
+    represented_candidates = classif_df[represented_mask]
+
+    # 5. Merge and Filter Monoexons
+    final_candidates = pd.concat([nic_nnc_candidates, ism_candidates, represented_candidates])
+
+    # With 'fsm', mono-exonic FSM artifacts stay as candidates, as in automatic rescue
+    if monoexons == 'fsm':
+        final_candidates = final_candidates[
+            (final_candidates['exons'] > 1) |
+            (final_candidates['structural_category'] == 'full-splice_match')
+        ]
+    elif monoexons != 'all':
         final_candidates = final_candidates[final_candidates['exons'] > 1]
         
     return final_candidates
