@@ -201,8 +201,14 @@ def run_td2(corrFASTA, orf_input, psauron_thr, threads):
     run_command(search_cmd, qc_logger, logFile, description="TD2 ORF search")
 
     # Now the actual prediction
+    longest_orfs = os.path.join(td2_path, "longest_orfs.pep")
     if os.path.exists(orf_output):
         qc_logger.info(f"{orf_output} already exists. Using it.")
+    elif not os.path.exists(longest_orfs) or os.path.getsize(longest_orfs) == 0:
+        # No ORF candidate (e.g. a chunk with only short isoforms): TD2.Predict would fail
+        # without its inputs, so no ORF is predicted and the isoforms are non-coding
+        qc_logger.warning(f"TD2 found no ORF candidates in {corrFASTA}; skipping TD2 ORF prediction.")
+        open(orf_output, 'w').close()
     else:
         qc_logger.info(f"Running TD2 ORF prediction on {orf_input}...")
         predict_cmd = f"cd {td2_path}; TD2.Predict -t {corrFASTA} -O ./ -P {psauron_thr} --retain-long-orfs-mode strict"

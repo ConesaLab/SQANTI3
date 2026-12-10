@@ -89,3 +89,24 @@ def test_genepred_in_pieces_is_identical(tmp_path, monkeypatch):
         assert sorted(os.listdir(run_dir)) == ["logs", "test_corrected.genePred", "test_corrected.gtf"]
     assert genepreds[0].count("\n") == 40
     assert genepreds[1] == genepreds[0]
+
+def test_td2_without_orf_candidates_skips_predict(tmp_path, monkeypatch):
+    # A chunk with only a short isoform: TD2.LongOrfs leaves longest_orfs.pep empty
+    from src import commands
+    from src.parsers import parse_TD2
+    fasta = tmp_path / "S1_corrected.fasta"
+    fasta.write_text(">PB.1.1\nACGT\n")
+    (tmp_path / "TD2").mkdir()
+    calls = []
+
+    def fake_run_command(cmd, *args, **kwargs):
+        calls.append(cmd)
+        if cmd.startswith("TD2.LongOrfs"):
+            (tmp_path / "TD2" / "longest_orfs.pep").write_text("")
+
+    monkeypatch.setattr(commands, "run_command", fake_run_command)
+    orf_output = commands.run_td2(str(fasta), None, 0.5, 1)
+
+    assert len(calls) == 1
+    assert os.path.getsize(orf_output) == 0
+    assert parse_TD2(str(tmp_path / "S1_corrected.faa"), orf_output) == {}

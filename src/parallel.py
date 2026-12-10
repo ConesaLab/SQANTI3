@@ -22,6 +22,9 @@ from src.module_logging import qc_logger
 
 # TODO: Create a special logging for the parallelization, to handle the individual logs of the splits into  their own files
 
+# transcript_id attribute of a GTF line
+GTF_TRANSCRIPT_ID = re.compile(r'transcript_id "([^"]+)"')
+
 def get_split_dir(outdir,prefix):
     split_prefix=os.path.join(os.path.abspath(outdir), prefix)
     split_directory = split_prefix+'_splits/'
@@ -375,6 +378,11 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
         os.makedirs(d, exist_ok=True)
         current_f = open(os.path.join(d, os.path.basename(args.isoforms) + '.split' + str(chunk_index)), 'w')
         split_outs.append((os.path.abspath(d), current_f.name))
+        chunk_files = [current_f]
+        # Chunk of each transcript_id, set by its first line: some tools (e.g. Bambu) write the
+        # exons of a transcript after lines of other transcripts, and a chunk boundary between
+        # them would split the transcript into two partial isoforms with the same ID
+        transcript_chunks = {}
 
         primary_features = ('\ttranscript\t', '\tmRNA\t', '\tmatch\t', '\tcDNA_match\t')
 
@@ -384,31 +392,46 @@ def split_input_run(args, outdir, genome_dict=None, reference=None):
                     if line.startswith('#'):
                         current_f.write(line)
                         continue
-                    
+
                     has_non_comment_record = True
-                    
+
                     # Check for boundary (a primary transcript line)
                     is_boundary = any(feat in line for feat in primary_features)
                     if is_boundary:
                         has_primary_feature = True
-                    
+                    transcript_match = GTF_TRANSCRIPT_ID.search(line)
+                    seen_chunk = (None if transcript_match is None
+                                  else transcript_chunks.get(transcript_match.group(1)))
+
                     # If we've reached the target chunk size, we only split AT a boundary
                     # so we don't sever a transcript from its downstream exons
-                    if current_chunk_bytes >= target_chunk_bytes and is_boundary:
+                    if current_chunk_bytes >= target_chunk_bytes and is_boundary and seen_chunk is None:
                         current_f.close()
                         chunk_index += 1
                         current_chunk_bytes = 0
-                        
+
                         d = os.path.join(SPLIT_ROOT_DIR, str(chunk_index))
                         os.makedirs(d, exist_ok=True)
                         current_f = open(os.path.join(d, os.path.basename(args.isoforms) + '.split' + str(chunk_index)), 'w')
                         split_outs.append((os.path.abspath(d), current_f.name))
+                        chunk_files.append(current_f)
 
-                    current_f.write(line)
-                    current_chunk_bytes += len(line.encode('utf-8'))
+                    if seen_chunk is None or seen_chunk == chunk_index:
+                        current_f.write(line)
+                        current_chunk_bytes += len(line.encode('utf-8'))
+                        if transcript_match is not None:
+                            transcript_chunks[transcript_match.group(1)] = chunk_index
+                    else:
+                        # A later line of a transcript that started in an earlier chunk
+                        earlier_f = chunk_files[seen_chunk]
+                        if earlier_f.closed:
+                            earlier_f = open(earlier_f.name, 'a')
+                            chunk_files[seen_chunk] = earlier_f
+                        earlier_f.write(line)
         finally:
-            if not current_f.closed:
-                current_f.close()
+            for chunk_f in chunk_files:
+                if not chunk_f.closed:
+                    chunk_f.close()
         
         if not has_non_comment_record:
             qc_logger.error(f"Input file '{args.isoforms}' contains only comments or is empty.")
