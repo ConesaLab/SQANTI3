@@ -136,18 +136,20 @@ class TestIdentifyRescueCandidates:
         assert result.empty
     
     def test_monoexonic_fsm_of_represented_reference(self):
-        """Mono-exonic FSM artifacts follow the same mono-exonic filter as other candidates."""
+        """Mono-exonic FSM artifacts are candidates with 'all' and 'fsm', other mono-exons only with 'all'."""
         df = pd.DataFrame({
-            'isoform': ['PB.1.1', 'PB.1.2'],
-            'structural_category': ['full-splice_match', 'full-splice_match'],
-            'exons': [1, 1],
-            'filter_result': ['Isoform', 'Artifact'],
-            'associated_transcript': ['REF1', 'REF1'],
-            'associated_gene': ['GENE1', 'GENE1']
+            'isoform': ['PB.1.1', 'PB.1.2', 'PB.1.3', 'PB.2.1'],
+            'structural_category': ['full-splice_match', 'full-splice_match',
+                                    'incomplete-splice_match', 'novel_in_catalog'],
+            'exons': [1, 1, 1, 1],
+            'filter_result': ['Isoform', 'Artifact', 'Artifact', 'Artifact'],
+            'associated_transcript': ['REF1', 'REF1', 'REF1', 'novel'],
+            'associated_gene': ['GENE1', 'GENE1', 'GENE1', 'GENE2']
         })
-        
-        assert 'PB.1.2' in identify_rescue_candidates(df, monoexons='all')['isoform'].values
-        assert identify_rescue_candidates(df, monoexons='fsm').empty
+
+        assert sorted(identify_rescue_candidates(df, monoexons='all')['isoform']) == ['PB.1.2', 'PB.1.3', 'PB.2.1']
+        assert list(identify_rescue_candidates(df, monoexons='fsm')['isoform']) == ['PB.1.2']
+        assert identify_rescue_candidates(df, monoexons='none').empty
     
     def test_non_artifacts_excluded(self, extended_classification_df):
         """Non-artifact NIC/NNC should be excluded."""

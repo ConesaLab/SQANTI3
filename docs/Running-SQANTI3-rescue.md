@@ -291,7 +291,7 @@ reference isoforms.
 
 - **Define rescue for mono-exon transcripts**: the `-e` flag (`--rescue_mono_exonic`) can be used to determine whether (and how) to perform the rescue on mono-exonic transcripts. The following options can be supplied:
   - `all` (default): all mono-exon transcripts classified as artifacts will be considered as rescue candidates, regardless of the category that they are classified into.
-  - `fsm`: mono-exonic transcripts will only be considered for the rescue if they belong to the full-splice match (FSM) category. In this case, mono-exons will be rescued via the [automatic rescue](#1a-automatic-rescue) strategy.
+  - `fsm`: mono-exonic transcripts will only be considered for the rescue if they belong to the full-splice match (FSM) category. In this case, mono-exons will be rescued via the [automatic rescue](#1a-automatic-rescue) strategy. In `full` mode, the mono-exonic FSM artifacts of a reference that kept an FSM are mapped as rescue candidates, and the mono-exonic artifacts of any other category are not.
   - `none`: do not consider mono-exonic transcripts for the rescue (all mono-exons classified as artifacts will be discarded and no reference representatives included in the final transcriptome).
 
 - **Output directory and outfile prefix**: the output directory can be set via the `-d` flag (default: current directory). Output files will be named using the prefix provided using the `-o` argument (default: SQANTI3).
