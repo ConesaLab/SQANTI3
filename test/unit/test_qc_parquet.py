@@ -1,0 +1,139 @@
+"""
+test_qc_parquet.py
+
+Unit tests for write_table_parquet: pandas reads the Parquet table with the
+columns, types and missing values it reads from the text (integers with
+missing values, columns without values, booleans, types that change from
+one block of text to the next, quoted values, CRLF line ends, a table
+without rows), and each row group holds one run of one chromosome. The
+missing text values are None in Parquet and NaN in the text.
+
+Version: 1.0
+Author: Adrian Berenguer-Agustí (I2SysBio-CSIC)
+Date: 2026-12-10
+"""
+
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+import pytest
+
+main_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+sys.path.insert(0, main_path)
+
+from src import qc_output  # noqa: E402
+from src.qc_output import write_table_parquet  # noqa: E402
+
+# Chromosome of each row: chr1 comes back after chr2, as in a table written
+# chunk by chunk.
+CHROMS = ["chr1"] * 5 + ["chr2"] * 4 + ["chr1"] * 3 + ["chrM"] * 2
+# Header of the test tables.
+HEADER = ["isoform", "chrom", "start", "ref_length", "int_then_float",
+          "no_values", "flag", "flag_na", "text", "ratio"]
+
+
+def _table_lines() -> list[list[str]]:
+    """Rows of a SQANTI3-like table, as text fields.
+
+    Returns:
+        One list of fields per row, in HEADER order.
+    """
+    n_rows = len(CHROMS)
+    result = []
+    for i, chrom in enumerate(CHROMS):
+        result.append([
+            f"PB.{i}.1", chrom, str(100 * i + 1),
+            # Missing only in the last rows, after the first blocks
+            "NA" if i > n_rows - 3 else str(2000 + i),
+            # Integers first, a decimal number at the end
+            "1.5" if i == n_rows - 1 else str(i),
+            "NA" if i % 2 else "",
+            "TRUE" if i % 3 else "FALSE",
+            "NA" if i == 4 else ("True" if i % 2 else "False"),
+            ["novel", "NA", '"quoted"', "", "n/a", "None"][i % 6],
+            f"{i / 7:.6f}"])
+
+    return result
+
+
+def _read_parquet(path: str) -> pd.DataFrame:
+    """Read a Parquet table with NaN, as read_csv gives, for missing text.
+
+    Args:
+        path: Parquet file.
+
+    Returns:
+        The table.
+    """
+    result = pd.read_parquet(path)
+    for col in result.columns[result.dtypes == object]:
+        values = result[col].to_numpy(copy=True)
+        values[pd.isna(values)] = np.nan
+        result[col] = values
+
+    return result
+
+
+def _write_text(path: str, rows: list[list[str]], line_end: str) -> None:
+    """Write HEADER and rows as a tab-separated table.
+
+    Args:
+        path: File to write.
+        rows: Rows of text fields.
+        line_end: Line terminator ("\\n" or "\\r\\n").
+    """
+    with open(path, "w", newline="") as handle:
+        for fields in [HEADER] + rows:
+            handle.write("\t".join(fields) + line_end)
+
+
+@pytest.mark.parametrize("block_bytes", [64 << 20, 200])
+@pytest.mark.parametrize("line_end", ["\n", "\r\n"])
+def test_same_as_text(tmp_path, monkeypatch, block_bytes, line_end):
+    monkeypatch.setattr(qc_output, "PARQUET_BLOCK_BYTES", block_bytes)
+    txt = str(tmp_path / "S1_classification.txt")
+    parquet = str(tmp_path / "S1_classification.parquet")
+    _write_text(txt, _table_lines(), line_end)
+
+    write_table_parquet(txt, parquet)
+
+    pd.testing.assert_frame_equal(_read_parquet(parquet),
+                                  pd.read_csv(txt, sep="\t"))
+
+
+@pytest.mark.parametrize("row_group_rows", [1 << 20, 2])
+def test_row_groups_hold_one_chromosome_run(tmp_path, monkeypatch,
+                                            row_group_rows):
+    monkeypatch.setattr(qc_output, "PARQUET_BLOCK_BYTES", 200)
+    monkeypatch.setattr(qc_output, "PARQUET_ROW_GROUP_ROWS", row_group_rows)
+    txt = str(tmp_path / "S1_junctions.txt")
+    parquet = str(tmp_path / "S1_junctions.parquet")
+    _write_text(txt, _table_lines(), "\r\n")
+
+    write_table_parquet(txt, parquet)
+
+    handle = pq.ParquetFile(parquet)
+    group_chroms = []
+    for i in range(handle.num_row_groups):
+        chroms = handle.read_row_group(i, columns=["chrom"]).column(0)
+        assert len(set(chroms.to_pylist())) == 1
+        assert len(chroms) <= row_group_rows
+        group_chroms.append(chroms[0].as_py())
+    runs = [c for i, c in enumerate(CHROMS) if i == 0 or c != CHROMS[i - 1]]
+    merged = [c for i, c in enumerate(group_chroms)
+              if i == 0 or c != group_chroms[i - 1]]
+    assert merged == runs
+
+
+def test_table_without_rows(tmp_path):
+    txt = str(tmp_path / "S1_junctions.txt")
+    parquet = str(tmp_path / "S1_junctions.parquet")
+    _write_text(txt, [], "\n")
+
+    write_table_parquet(txt, parquet)
+
+    pd.testing.assert_frame_equal(_read_parquet(parquet),
+                                  pd.read_csv(txt, sep="\t"))

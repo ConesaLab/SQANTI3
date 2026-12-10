@@ -6,6 +6,10 @@ import pickle
 from itertools import chain
 
 from bx.intervals import Interval
+import numpy as np
+import pyarrow as pa
+import pyarrow.csv as pa_csv
+import pyarrow.parquet as pq
 
 from src.utilities.cupcake.io.GFF import collapseGFFReader, write_collapseGFF_format
 from src.commands import (
@@ -16,6 +20,17 @@ from src.config import utilitiesPath
 from src.helpers import NOVEL_GENE_CATEGORIES, get_isoform_hits_name, get_omitted_name
 from src.module_logging import qc_logger
 from src.utils import find_closest_in_list
+
+# Values that pandas reads as missing by default (pandas STR_NA_VALUES): the nulls of a table
+# written in Parquet, so that it reads as its text does
+PANDAS_NA_VALUES = ['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan', '1.#IND',
+                    '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None', 'n/a', 'nan', 'null']
+# Bytes of text parsed at a time when a table is written in Parquet: with larger blocks, or
+# with the threads of the pyarrow reader (which parse blocks ahead), the conversion of the
+# junctions of 2.1 M reads (1.2 GB) peaked at 1.4-2.0 GB instead of 0.38 GB, in the same time
+PARQUET_BLOCK_BYTES = 4 << 20
+# Most rows in a row group of a table written in Parquet
+PARQUET_ROW_GROUP_ROWS = 1 << 20
 
 def write_omitted_isoforms(isoforms_info, outdir,prefix,min_ref_len,is_fusion,header=None):
     if min_ref_len > 0 and not is_fusion:
@@ -101,6 +116,121 @@ def write_junction_output(outputJuncPath, RTS_info, fields_junc_cur, junction_fi
                             fout_junc.writerow(r)
             if remove_tables:
                 os.remove(path)
+
+
+def _text_column_types(txt_path: str, names: list[str]) -> dict:
+    """
+    Arrow type of each column of a tab-separated table, as pandas infers it from the whole
+    table. Each block of about PARQUET_BLOCK_BYTES is parsed on its own (pyarrow fixes the
+    types of a streamed table on its first block) and the types of the blocks are joined:
+    integers with decimals are float64, any other mix is text. A column without any value
+    is float64, as pandas reads it, and the columns of a table without rows are text.
+
+    :param txt_path: tab-separated table with a header line
+    :param names: names of its columns, in order
+    :return: dict of column name -> pyarrow DataType (int64, float64, bool or string)
+    """
+    seen = {name: set() for name in names}
+    n_rows = 0
+    options = {
+        'read_options': pa_csv.ReadOptions(column_names=names),
+        'parse_options': pa_csv.ParseOptions(delimiter='\t'),
+        'convert_options': _text_convert_options()}
+    with open(txt_path, 'rb') as handle:
+        handle.readline()
+        data = b''
+        more = True
+        while more:
+            block = handle.read(PARQUET_BLOCK_BYTES)
+            more = bool(block)
+            data += block
+            # Blocks end at a line end, so that no row is split between two of them
+            cut = data.rfind(b'\n') + 1 if more else len(data)
+            if data[:cut].strip():
+                table = pa_csv.read_csv(pa.BufferReader(data[:cut]), **options)
+                n_rows += table.num_rows
+                for name, column_type in zip(table.column_names, table.schema.types):
+                    if not pa.types.is_null(column_type):
+                        seen[name].add(column_type)
+            data = data[cut:]
+    result = {}
+    for name in names:
+        types = seen[name]
+        if n_rows == 0:
+            result[name] = pa.string()
+        elif not types:
+            result[name] = pa.float64()
+        elif types == {pa.int64()}:
+            result[name] = pa.int64()
+        elif types <= {pa.int64(), pa.float64()}:
+            result[name] = pa.float64()
+        elif types == {pa.bool_()}:
+            result[name] = pa.bool_()
+        else:
+            result[name] = pa.string()
+
+    return result
+
+
+def _text_convert_options(column_types: dict | None = None) -> pa_csv.ConvertOptions:
+    """
+    How pyarrow converts the values of a SQANTI3 text table as pandas reads them: the values
+    pandas reads as missing are null, only True/False words are booleans and no text is a
+    date.
+
+    :param column_types: dict of column name -> pyarrow DataType, or None to infer them
+    :return: pyarrow CSV conversion options
+    """
+    result = pa_csv.ConvertOptions(
+        column_types=column_types, null_values=PANDAS_NA_VALUES, strings_can_be_null=True,
+        true_values=['True', 'TRUE', 'true'], false_values=['False', 'FALSE', 'false'],
+        timestamp_parsers=[])
+
+    return result
+
+
+def write_table_parquet(txt_path: str, parquet_path: str, group_column: str = 'chrom') -> None:
+    """
+    Write a tab-separated table (the classification or the junctions) in Parquet, with zstd,
+    so that pandas reads it with the columns, types and missing values it reads from the
+    text. The types are those of the whole table (_text_column_types), and the rows are
+    then converted and written one block of text at a time. A row group holds the rows of one
+    run of group_column (at most PARQUET_ROW_GROUP_ROWS), so that a reader can take the rows
+    of one chromosome from the row group statistics.
+
+    :param txt_path: tab-separated table with a header line
+    :param parquet_path: Parquet file to write
+    :param group_column: column whose runs of equal values start a new row group
+    """
+    with open(txt_path) as handle:
+        names = handle.readline().rstrip('\r\n').split('\t')
+    column_types = _text_column_types(txt_path, names)
+    schema = pa.schema([(name, column_types[name]) for name in names])
+    reader = pa_csv.open_csv(txt_path,
+                             read_options=pa_csv.ReadOptions(block_size=PARQUET_BLOCK_BYTES,
+                                                             use_threads=False),
+                             parse_options=pa_csv.ParseOptions(delimiter='\t'),
+                             convert_options=_text_convert_options(column_types))
+    parquet_writer = pq.ParquetWriter(parquet_path, schema, compression='zstd')
+    pending = []
+    n_pending = 0
+    current = None
+    for batch in reader:
+        groups = batch.column(group_column).to_numpy(zero_copy_only=False)
+        bounds = [0, *(np.flatnonzero(groups[1:] != groups[:-1]) + 1).tolist(), len(groups)]
+        for start, end in zip(bounds[:-1], bounds[1:]):
+            if pending and (groups[start] != current or n_pending >= PARQUET_ROW_GROUP_ROWS):
+                parquet_writer.write_table(pa.Table.from_batches(pending),
+                                           row_group_size=PARQUET_ROW_GROUP_ROWS)
+                pending, n_pending = [], 0
+            pending.append(batch.slice(start, end - start))
+            n_pending += end - start
+            current = groups[start]
+    if pending:
+        parquet_writer.write_table(pa.Table.from_batches(pending),
+                                   row_group_size=PARQUET_ROW_GROUP_ROWS)
+    parquet_writer.close()
+
 
 def write_isoform_hits(outdir,prefix, isoforms_info):
     fields_hits = ['Isoform', 'Isoform_length', 'Isoform_exon_number', 'Hit', 'Hit_length', 'Hit_exon_number', 'Match', 'Diff_to_TSS', 'Diff_to_TTS', 'Matching_type']

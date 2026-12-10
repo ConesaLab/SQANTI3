@@ -15,6 +15,8 @@ from src.parallel import (read_shared_inputs, split_input_run, combine_split_run
                           WorkerKilledError)
 from src.commands import KILLED_EXIT_CODE
 from src.config import __version__
+from src.helpers import get_class_junc_filenames
+from src.qc_output import write_table_parquet
 from src.argparse_utils import qc_args_validation
 from src.logging_config import qc_art, art_logger
 from src.module_logging import qc_logger, update_logger
@@ -57,11 +59,19 @@ def run_qc(args, genome_dict=None, reference=None):
         shutil.rmtree(SPLIT_ROOT_DIR)
 
     if args.isoAnnotLite:
-        from src.helpers import get_corr_filenames, get_class_junc_filenames
+        from src.helpers import get_corr_filenames
         from src.qc_pipeline import run_isoAnnotLite 
         corrGTF, _, _, _ , _ = get_corr_filenames(args.dir,args.output)
         outputClassPath, outputJuncPath = get_class_junc_filenames(args.dir,args.output)
         run_isoAnnotLite(corrGTF, outputClassPath, outputJuncPath, args.output, args.gff3)
+
+    # The tables are converted last, once every step that reads the text has run
+    if args.parquet:
+        for txt_path in get_class_junc_filenames(args.dir, args.output):
+            if os.path.exists(txt_path):
+                qc_logger.info(f"Writing {os.path.basename(txt_path)} in Parquet")
+                write_table_parquet(txt_path, os.path.splitext(txt_path)[0] + ".parquet")
+                os.remove(txt_path)
 
 def main():
     art_logger.info(qc_art())
