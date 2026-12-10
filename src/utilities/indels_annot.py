@@ -23,8 +23,9 @@ B	BAM_CBACK	9
 
 MAX_DIST_FROM_JUNC = 10 # maximum distance from junction in which we label "indel near junction"
 FIELDS_INDEL = ['isoform', 'indelStart', 'indelEnd', 'nt', 'nearJunction', 'junctionStart', 'junctionEnd', 'indelType']
-# Codes of the CIGAR operations that move along the reference here (M, D, N, P, B)
-REF_ADVANCING_OPS = frozenset((0, 2, 3, 6, 9))
+# Codes of the CIGAR operations that consume the reference (M, D, N, =, X), as in the SAM
+# specification: '='/'X' alignments (pbmm2, minimap2 --eqx) are placed as M ones
+REF_ADVANCING_OPS = frozenset((0, 2, 3, 7, 8))
 
 
 def calc_indels_from_sam(samFile, write_table=True):
