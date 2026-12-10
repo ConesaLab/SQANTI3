@@ -99,6 +99,10 @@ LOAD_CHUNK_ROWS = 1_000_000
 # sqanti3_reads.PANDAS_NA_VALUES), for the tables parsed by pyarrow
 PANDAS_NA_VALUES = ['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan', '1.#IND',
                     '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None', 'n/a', 'nan', 'null']
+# Optional support columns of the classification, filled only when SQANTI3 was given CAGE
+# peaks, polyA sites or motifs, or short reads
+SUPPORT_COLUMNS = ('within_CAGE_peak', 'dist_to_CAGE_peak', 'within_polyA_site',
+                   'dist_to_polyA_site', 'polyA_motif_found', 'ratio_TSS')
 # Summary tables written in Parquet with --parquet (the others stay CSV): those with a row per
 # gene, UJC or splice site of every sample
 PARQUET_TABLES = ('_gene_counts.csv', '_ujc_counts.csv', '_cv.csv', '_site_offsets.csv')
@@ -3583,6 +3587,12 @@ def proc_samples(args, design_file, ref):
         # evidence-free or older SQANTI3 output, and must not break the load.
         class_DF = load_sqanti_file(class_file, class_cols, class_dtypes, tolerant=True)
         #class_DF = load_sqanti_file(class_file, class_cols)
+        # An optional support column without any value (no CAGE, polyA or short-read data
+        # given to SQANTI3) reads as an absent one (_column_is_populated); dropped in place,
+        # it no longer takes 15 % of the memory of the table while the junctions are read
+        for col in SUPPORT_COLUMNS:
+            if col in class_DF.columns and not class_DF[col].notna().any():
+                del class_DF[col]
     
         ##Merge in ref DF
         class_DF = merge_ref_genes(class_DF, ref_DF)
