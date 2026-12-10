@@ -41,6 +41,7 @@ def reads_argparser():
     pio.add_argument('--config', type=str, dest="CONFIG", default=None, required=False, help='\t\tYAML file overriding QC-flag thresholds and other cut-offs (intra-priming %%A, PCA variance, length bins). Defaults reproduce the standard behaviour.')
     pio.add_argument('--all_tables', dest="ALLTABLES", action='store_true', help='Export all output tables. Default tables are gene counts, ujc counts, length_summary, cv and underannotated gene tables')
     pio.add_argument('--pca_tables', dest="PCATABLES", action='store_true', help='Export table for making PCA plots')
+    pio.add_argument('--parquet', action='store_true', help='Write the per-read tables in Parquet (zstd) instead of text: the classification and junctions of the SQANTI3-QC of each sample, its reads classification, and the gene_counts, ujc_counts, cv and site_offsets tables of the run (the other tables stay CSV). pandas reads the same columns, types and missing values as from the text. --sqanti_dirs and --skip_hash read QC outputs in either format')
 
     pf = parser.add_argument_group("Filtering options")
     pf.add_argument('--min_ref_len', type=int, default=0, help="\t\tMinimum reference transcript length. Default: 0 bp")

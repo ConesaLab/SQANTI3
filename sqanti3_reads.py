@@ -3,7 +3,9 @@ import argparse
 import subprocess, os, sys, fnmatch, shutil
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.csv as pa_csv
+import pyarrow.parquet as pq
 import pandas as pd
 import hashlib
 import pysam
@@ -17,6 +19,7 @@ from src.reads_argparse import reads_argparser
 from src.module_logging import reads_logger, update_logger
 from src.commands import KILLED_EXIT_CODE, minimap2_index_command, split_minimap2_args
 from src.helpers import has_reference_sequences
+from src.qc_output import write_table_parquet
 from src.parallel import (WorkerKilledError, available_cpu_count, chunk_cpu_plan, memory_budget,
                           read_shared_inputs, run_workers)
 import logging
@@ -82,6 +85,26 @@ TEXT_READ_BLOCK_SIZE = 1 << 20
 # Values that pd.read_csv reads as missing by default (pandas STR_NA_VALUES)
 PANDAS_NA_VALUES = ['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan', '1.#IND',
                     '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None', 'n/a', 'nan', 'null']
+# Bytes of text per row of a classification written in Parquet, to estimate memory from its
+# rows as from the size of its text (D5_2: 5.36 GB of text for 17.8 M reads)
+CLASSIFICATION_TEXT_BYTES_PER_ROW = 300
+# Rows of a junction table in Parquet read at a time to build the junction chains
+UJC_PARQUET_BATCH_ROWS = 1 << 20
+
+
+def existing_table(txt_path: str) -> str:
+    """Path of a table of SQANTI3-QC or SQANTI-reads as it is on disk: the text table, or else
+    the Parquet table of the same name, written with --parquet.
+
+    :param txt_path: path of the table with its .txt extension
+    :return: txt_path if it exists, else its .parquet path if that exists, else txt_path
+    """
+    result = txt_path
+    parquet_path = os.path.splitext(txt_path)[0] + ".parquet"
+    if not os.path.exists(txt_path) and os.path.exists(parquet_path):
+        result = parquet_path
+
+    return result
 
 
 def _run_parallel(func, items, jobs):
@@ -107,7 +130,7 @@ def _missing_qc_outputs(args, sample_id: str, file_acc: str) -> list[str]:
 
     The UJC step reads the classification and the junctions of the sample, and the tables
     read its junctions too; with --skip_hash, the reads classification already carries the
-    hashes.
+    hashes. Each table may be text or Parquet.
 
     :param args: SQANTI-reads arguments (sqanti_dirs and SKIPHASH)
     :param sample_id: sampleID of the sample, the prefix of its files
@@ -120,7 +143,8 @@ def _missing_qc_outputs(args, sample_id: str, file_acc: str) -> list[str]:
         suffixes = ("_classification.txt", "_junctions.txt")
     sample_dir = os.path.join(args.sqanti_dirs, str(file_acc))
     result = [f"{sample_id}{suffix}" for suffix in suffixes
-              if not os.path.isfile(os.path.join(sample_dir, f"{sample_id}{suffix}"))]
+              if not os.path.isfile(existing_table(os.path.join(sample_dir,
+                                                                f"{sample_id}{suffix}")))]
 
     return result
 
@@ -161,7 +185,8 @@ def check_sqanti_dirs(args, df: pd.DataFrame) -> pd.Series:
     if problems:
         reads_logger.error(
             f"ERROR: SQANTI3-QC outputs missing in --sqanti_dirs {args.sqanti_dirs} (one folder "
-            f"per file_acc, files prefixed with the sampleID):\n" + "\n".join(problems)
+            f"per file_acc, files prefixed with the sampleID, as .txt or .parquet):\n"
+            + "\n".join(problems)
             + "\nRun the QC of these samples first (e.g. sqanti3_reads.py --qc_only), or put "
             "their reads in --raw_data_dir and give --refFasta (not possible with --skip_hash)")
         sys.exit(-1)
@@ -277,7 +302,8 @@ def qc_memory_estimate(reads_file: str, chunks: int) -> int:
 
 def tables_memory_estimate(classification_file: str, per_byte: float) -> int:
     """Estimated peak memory of the UJC step or of the tables of a sample, from the size of its
-    classification (one row per read); 0 if the file is not there.
+    classification (one row per read); 0 if the file is not there. A classification in Parquet
+    is taken as the size of its text, from its number of rows.
 
     :param classification_file: classification of the sample
     :param per_byte: bytes of memory per byte of the file (UJC_MEMORY_PER_BYTE or
@@ -286,7 +312,12 @@ def tables_memory_estimate(classification_file: str, per_byte: float) -> int:
     """
     result = 0
     if os.path.exists(classification_file):
-        result = int(TABLES_MEMORY_FIXED + os.path.getsize(classification_file) * per_byte)
+        if classification_file.endswith(".parquet"):
+            text_bytes = (pq.ParquetFile(classification_file).metadata.num_rows
+                          * CLASSIFICATION_TEXT_BYTES_PER_ROW)
+        else:
+            text_bytes = os.path.getsize(classification_file)
+        result = int(TABLES_MEMORY_FIXED + text_bytes * per_byte)
 
     return result
 
@@ -354,10 +385,13 @@ def _run_qc_in_process(cmd, genome_dict, reference, keep_intermediates):
         reads_logger.error(str(error))
         sys.exit(KILLED_EXIT_CODE)
     # After the QC, SQANTI-reads only reads the classification and the junctions (UJC step,
-    # tables) and the alignment summary (report) of the sample
+    # tables) and the alignment summary (report) of the sample; the tables are text, or Parquet
+    # with --parquet
     if not keep_intermediates:
         remove_qc_intermediates(qc_args.dir, {f"{qc_args.output}_classification.txt",
                                               f"{qc_args.output}_junctions.txt",
+                                              f"{qc_args.output}_classification.parquet",
+                                              f"{qc_args.output}_junctions.parquet",
                                               f"{qc_args.output}_alignment_summary.txt", "logs"})
 
 def _run_qc_samples(args, qc_cmds):
@@ -551,6 +585,8 @@ def get_method_runSQANTI3(args, df):
                 "-s", str(args.sites),
                 "--report", "skip",
             ]
+            if getattr(args, "parquet", False):
+                cmd_sqanti.append("--parquet")
 
             qc_cmds.append(cmd_sqanti)
             continue
@@ -590,6 +626,8 @@ def get_method_runSQANTI3(args, df):
                 "-s", str(args.sites),
                 "--report", "skip",
             ]
+            if getattr(args, "parquet", False):
+                cmd_sqanti.append("--parquet")
             # SQANTI3-QC tells aligned from unaligned BAM/SAM files; a fastq file is always mapped
             if aligned_files is None:
                 cmd_sqanti.append("--fasta")
@@ -687,10 +725,10 @@ def _ujc_paths(args, row):
     # If not (fast mode), the output is in args.dir.
     possible_input_path_new = os.path.join(args.OUTPUT, file_acc, sampleID)
 
-    # We check for the classification file to confirm presence
-    if os.path.exists(f"{possible_input_path_new}_classification.txt"):
+    # We check for the classification file (text or Parquet) to confirm presence
+    if os.path.exists(existing_table(f"{possible_input_path_new}_classification.txt")):
          inputPathPrefix = possible_input_path_new
-    elif args.sqanti_dirs and os.path.exists(os.path.join(args.sqanti_dirs, file_acc, f"{sampleID}_classification.txt")):
+    elif args.sqanti_dirs and os.path.exists(existing_table(os.path.join(args.sqanti_dirs, file_acc, f"{sampleID}_classification.txt"))):
          inputPathPrefix = os.path.join(args.sqanti_dirs, file_acc, sampleID)
     else:
          reads_logger.error(f"Could not find SQANTI3 output for sample {sampleID} in {args.OUTPUT} or {args.sqanti_dirs}")
@@ -706,7 +744,8 @@ def _ujc_paths(args, row):
 
 def _build_ujc_chains(inputPathPrefix, outputPathPrefix):
     """Write the junction chain of every multi-exon read of a sample to its tmp_UJC.txt
-    file, in a single streaming awk pass over the junction table of the sample.
+    file, in a single streaming awk pass over the junction table of the sample, or to its
+    tmp_UJC.parquet file when the junction table is in Parquet.
 
     :param inputPathPrefix: prefix of the SQANTI3-QC outputs of the sample
     :param outputPathPrefix: prefix of the SQANTI-reads outputs of the sample
@@ -714,25 +753,106 @@ def _build_ujc_chains(inputPathPrefix, outputPathPrefix):
     # Every multi-exon read's junction chain in a single streaming awk pass (see _UJC_AWK
     # above). This replaces the gffread -> gtftools -> bedtools pipeline whose gffread step
     # alone took ~11 h on a 6 GB GTF and whose gtftools step took ~75 min/sample.
-    input_junctions = f"{inputPathPrefix}_junctions.txt"
+    input_junctions = existing_table(f"{inputPathPrefix}_junctions.txt")
     if not os.path.exists(input_junctions):
         reads_logger.error(f"Input junction file not found: {input_junctions}")
         sys.exit(-1)
 
-    # Invoke awk WITHOUT a shell: the program and the table path are passed as argv
-    # elements and stdout is redirected through a Python file handle, so a sample
-    # path containing spaces/quotes/other shell metacharacters cannot break the
-    # command or inject anything. LC_ALL=C (via env, not a shell prefix) keeps
-    # gawk out of slow multibyte-locale paths; the awk is otherwise I/O-bound.
+    # A chain file of the other format, left by an earlier run, would be read instead
     ujc_txt = f"{outputPathPrefix}tmp_UJC.txt"
-    _awk_env = {**os.environ, "LC_ALL": "C"}
-    try:
-        with open(ujc_txt, "w") as _ujc_out:
-            subprocess.check_call(["awk", _UJC_AWK, input_junctions],
-                                  stdout=_ujc_out, env=_awk_env)
-    except subprocess.CalledProcessError:
-        reads_logger.error(f"ERROR building UJC chains (awk) from {input_junctions}")
-        sys.exit(-1)
+    ujc_parquet = f"{outputPathPrefix}tmp_UJC.parquet"
+    for path in (ujc_txt, ujc_parquet):
+        if os.path.exists(path):
+            os.remove(path)
+    if input_junctions.endswith(".parquet"):
+        _write_parquet_ujc_chains(input_junctions, ujc_parquet)
+    else:
+        # Invoke awk WITHOUT a shell: the program and the table path are passed as argv
+        # elements and stdout is redirected through a Python file handle, so a sample
+        # path containing spaces/quotes/other shell metacharacters cannot break the
+        # command or inject anything. LC_ALL=C (via env, not a shell prefix) keeps
+        # gawk out of slow multibyte-locale paths; the awk is otherwise I/O-bound.
+        _awk_env = {**os.environ, "LC_ALL": "C"}
+        try:
+            with open(ujc_txt, "w") as _ujc_out:
+                subprocess.check_call(["awk", _UJC_AWK, input_junctions],
+                                      stdout=_ujc_out, env=_awk_env)
+        except subprocess.CalledProcessError:
+            reads_logger.error(f"ERROR building UJC chains (awk) from {input_junctions}")
+            sys.exit(-1)
+
+def _arrow_text(column: pa.Array | pa.ChunkedArray) -> pa.Array | pa.ChunkedArray:
+    """Values of a column read from Parquet as the text of the table they were converted from.
+
+    Integers give their digits and booleans TRUE/FALSE, as SQANTI3-QC writes them. Decimal
+    numbers give the shortest text of their value, which is the text of the table for the
+    numbers SQANTI3-QC writes.
+
+    :param column: column of a table read from Parquet
+    :return: the column as strings, nulls kept
+    """
+    if pa.types.is_boolean(column.type):
+        result = pc.if_else(column, "TRUE", "FALSE")
+    else:
+        result = pc.cast(column, pa.string())
+
+    return result
+
+def _ujc_chain_table(table: pa.Table) -> pa.Table:
+    """Junction chain of each read of a junction table whose reads all have their rows in it,
+    as _UJC_AWK writes it.
+
+    :param table: junction table with the columns isoform, chrom, strand,
+        genomic_start_coord and genomic_end_coord, the rows of each read consecutive
+    :return: table with the columns isoform and jxn_string, one row per read, in order
+    """
+    isoforms = _arrow_text(table["isoform"]).to_numpy(zero_copy_only=False)
+    first_rows = np.flatnonzero(np.r_[True, isoforms[1:] != isoforms[:-1]])
+    chroms = _arrow_text(table["chrom"]).to_numpy(zero_copy_only=False)[first_rows]
+    strands = _arrow_text(table["strand"]).to_numpy(zero_copy_only=False)[first_rows]
+    # "_<start>_<end>" of each intron, joined over the rows of each read
+    introns = pc.binary_join_element_wise("", _arrow_text(table["genomic_start_coord"]),
+                                          _arrow_text(table["genomic_end_coord"]), "_")
+    introns = introns.to_numpy(zero_copy_only=False)
+    chains = np.add.reduceat(introns, first_rows) if len(first_rows) else introns
+    jxn_strings = [f"chr{chrom.removeprefix('chr')}_{strand}{chain}"
+                   for chrom, strand, chain in zip(chroms, strands, chains)]
+    result = pa.table({"isoform": pa.array(isoforms[first_rows], pa.string()),
+                       "jxn_string": pa.array(jxn_strings, pa.string())})
+
+    return result
+
+def _write_parquet_ujc_chains(junctions_path: str, ujc_path: str,
+                              batch_rows: int = UJC_PARQUET_BATCH_ROWS) -> None:
+    """Write the junction chain of every multi-exon read of a sample, as _UJC_AWK does from
+    the text table, from its junction table in Parquet to a Parquet table with the columns
+    isoform and jxn_string.
+
+    The table is read batch_rows rows at a time. The rows of a read are consecutive, so the
+    rows of the last read of a batch are carried over to the next one.
+
+    :param junctions_path: junction table of the sample in Parquet
+    :param ujc_path: Parquet file to write
+    :param batch_rows: rows read at a time
+    """
+    columns = ["isoform", "chrom", "strand", "genomic_start_coord", "genomic_end_coord"]
+    schema = pa.schema([("isoform", pa.string()), ("jxn_string", pa.string())])
+    writer = pq.ParquetWriter(ujc_path, schema, compression="zstd")
+    carried = None
+    for batch in pq.ParquetFile(junctions_path).iter_batches(batch_size=batch_rows,
+                                                             columns=columns):
+        table = pa.Table.from_batches([batch])
+        if carried is not None:
+            table = pa.concat_tables([carried, table])
+        isoforms = _arrow_text(table["isoform"]).to_numpy(zero_copy_only=False)
+        changes = np.flatnonzero(isoforms[1:] != isoforms[:-1]) + 1
+        last_read = int(changes[-1]) if len(changes) else 0
+        if last_read > 0:
+            writer.write_table(_ujc_chain_table(table.slice(0, last_read)))
+        carried = table.slice(last_read)
+    if carried is not None and carried.num_rows > 0:
+        writer.write_table(_ujc_chain_table(carried))
+    writer.close()
 
 def _read_text_columns(path: str, columns: list[str], header: bool = True) -> pd.DataFrame:
     """Read columns of a tab-separated table as text, as pd.read_csv(dtype="str") reads them.
@@ -742,7 +862,8 @@ def _read_text_columns(path: str, columns: list[str], header: bool = True) -> pd
     whole Arrow table plus its parse buffers and the Python strings of pandas, held at once,
     doubled the peak of the step. The values that pandas reads as missing by default are NaN,
     the rest are the text of the file. An empty file (a sample without multi-exon reads) is
-    read by pandas, as pyarrow cannot read it.
+    read by pandas, as pyarrow cannot read it. A table in Parquet (.parquet) is read one batch
+    at a time and its values given as their text (_arrow_text).
 
     :param path: table file
     :param columns: names of the columns to read (header = True), or of all the columns of a
@@ -750,7 +871,19 @@ def _read_text_columns(path: str, columns: list[str], header: bool = True) -> pd
     :param header: whether the first line of the file names its columns
     :return: the columns, in file order, as object columns of str and NaN
     """
-    if os.path.getsize(path) == 0:
+    if path.endswith(".parquet"):
+        # A table in Parquet names its columns; its values are given as their text
+        parquet_file = pq.ParquetFile(path)
+        file_columns = [col for col in parquet_file.schema_arrow.names if col in columns]
+        frames = [pa.table([_arrow_text(batch.column(col)) for col in file_columns],
+                           names = file_columns).to_pandas()
+                  for batch in parquet_file.iter_batches(columns = file_columns)]
+        if frames:
+            result = pd.concat(frames, ignore_index = True)
+        else:
+            result = pd.DataFrame({col: pd.Series(dtype = object) for col in file_columns})
+        del frames
+    elif os.path.getsize(path) == 0:
         result = pd.read_csv(path, sep = "\t", names = columns, dtype = "str")
     else:
         reader = pa_csv.open_csv(
@@ -767,13 +900,13 @@ def _read_text_columns(path: str, columns: list[str], header: bool = True) -> pd
         else:
             result = reader.schema.empty_table().to_pandas()
         del frames
-        # pyarrow gives None where pandas gives NaN
-        for col in result.columns:
-            missing = result[col].isna().to_numpy()
-            if missing.any():
-                values = result[col].to_numpy(dtype = object, copy = True)
-                values[missing] = np.nan
-                result[col] = values
+    # pyarrow gives None where pandas gives NaN
+    for col in result.columns:
+        missing = result[col].isna().to_numpy()
+        if missing.any():
+            values = result[col].to_numpy(dtype = object, copy = True)
+            values[missing] = np.nan
+            result[col] = values
 
     return result
 
@@ -787,7 +920,7 @@ def _read_ujc_chains(inputPathPrefix, outputPathPrefix):
         (NaN for monoexons)
     """
     ## Pandas merge to the left
-    input_classfile = f"{inputPathPrefix}_classification.txt"
+    input_classfile = existing_table(f"{inputPathPrefix}_classification.txt")
     if not os.path.exists(input_classfile):
          reads_logger.error(f"Input classification file not found: {input_classfile}")
          sys.exit(-1)
@@ -796,11 +929,14 @@ def _read_ujc_chains(inputPathPrefix, outputPathPrefix):
     # 7=structural_category, 11=associated_transcript. (Earlier code mislabeled
     # col 2=start as "strand" and col 7=structural_category as "associated_transcript",
     # which corrupted the monoexon UJC — every monoexon got a unique, unshareable hash.)
-    header = pd.read_csv(input_classfile, sep = "\t", nrows = 0).columns
+    if input_classfile.endswith(".parquet"):
+        header = pq.ParquetFile(input_classfile).schema_arrow.names
+    else:
+        header = pd.read_csv(input_classfile, sep = "\t", nrows = 0).columns
     clas_df = _read_text_columns(input_classfile, [header[i] for i in (0, 1, 2, 3, 4, 7, 11)])
     clas_df.columns = ["isoform", "chr", "start", "end", "strand", "structural_category", "associated_transcript"]
-    ujc_df = _read_text_columns(f"{outputPathPrefix}tmp_UJC.txt", ["isoform", "jxn_string"],
-                                header = False)
+    ujc_df = _read_text_columns(existing_table(f"{outputPathPrefix}tmp_UJC.txt"),
+                                ["isoform", "jxn_string"], header = False)
 
     # Each read has one junction chain: its chain is looked up by position, which gives the
     # table of the left merge (classification order, NaN without chain) without its join
@@ -816,6 +952,46 @@ def _read_ujc_chains(inputPathPrefix, outputPathPrefix):
 
     return merged_df
 
+def _write_parquet_reads_classification(input_parquet: str, output_parquet: str,
+                                        new_columns: pd.DataFrame,
+                                        genes: pd.Series) -> None:
+    """Write the reads classification of a sample from its classification in Parquet: the
+    classification with the novel gene of each novel read as its associated_gene and the
+    columns jxn_string and jxnHash appended, as the text reads classification is written.
+    It is written one row group of the classification at a time, so a row group still holds
+    the rows of one chromosome.
+
+    :param input_parquet: classification of the sample in Parquet
+    :param output_parquet: Parquet file to write
+    :param new_columns: jxn_string and jxnHash of each read, in classification order
+    :param genes: novel gene of each read (NaN for the other reads), in classification order
+    """
+    parquet_file = pq.ParquetFile(input_parquet)
+    schema = parquet_file.schema_arrow.remove_metadata()
+    gene_index = schema.get_field_index("associated_gene")
+    for name in new_columns.columns:
+        schema = schema.append(pa.field(name, pa.string()))
+    gene_values = genes.to_numpy(dtype = object)
+    writer = pq.ParquetWriter(output_parquet, schema, compression = "zstd")
+    offset = 0
+    for i in range(parquet_file.num_row_groups):
+        table = parquet_file.read_row_group(i).replace_schema_metadata(None)
+        rows = slice(offset, offset + table.num_rows)
+        group_genes = gene_values[rows]
+        has_gene = pd.notna(group_genes)
+        if has_gene.any():
+            associated = _arrow_text(table.column(gene_index)).to_numpy(zero_copy_only = False)
+            associated[has_gene] = group_genes[has_gene]
+            table = table.set_column(gene_index, schema.field(gene_index),
+                                     pa.array(associated, pa.string()))
+        for name in new_columns.columns:
+            table = table.append_column(schema.field(name),
+                                        pa.array(new_columns[name].to_numpy(dtype = object)[rows],
+                                                 pa.string(), from_pandas = True))
+        writer.write_table(table)
+        offset += table.num_rows
+    writer.close()
+
 def make_UJC_hash(args, df):
 
     # Per-sample UJC hashing (single awk pass over the junction table + pandas). Each sample
@@ -825,8 +1001,9 @@ def make_UJC_hash(args, df):
     # a novel gene gets the same name in every sample.
     rows = [row for _, row in df.iterrows()]
     jobs = memory_capped_jobs(thread_jobs(args),
-                              [tables_memory_estimate(f"{_ujc_paths(args, row)[0]}_classification.txt",
-                                                      UJC_MEMORY_PER_BYTE)
+                              [tables_memory_estimate(
+                                  existing_table(f"{_ujc_paths(args, row)[0]}_classification.txt"),
+                                  UJC_MEMORY_PER_BYTE)
                                for row in rows])
     novel_reads = {}
 
@@ -887,35 +1064,53 @@ def make_UJC_hash(args, df):
         # the merge preserves the classification's row order, so a positional paste is
         # correct. Dropping the other four columns (incl. the long per-read isoform IDs)
         # avoids writing millions of discarded values to the temp file.
-        input_classfile = f"{inputPathPrefix}_classification.txt"
-        ujc_txt = f"{outputPathPrefix}tmp_UJC.txt"
+        input_classfile = existing_table(f"{inputPathPrefix}_classification.txt")
+        ujc_file = existing_table(f"{outputPathPrefix}tmp_UJC.txt")
         temp_txt = f"{outputPathPrefix}_temp.txt"
         out_txt = f"{outputPathPrefix}_reads_classification.txt"
-        merged_df[["jxn_string", "jxnHash"]].to_csv(temp_txt, index = False, sep = "\t")
+        out_parquet = f"{outputPathPrefix}_reads_classification.parquet"
+        # A reads classification of the other format, left by an earlier run, would be read
+        for path in (out_txt, out_parquet):
+            if os.path.exists(path):
+                os.remove(path)
 
-        # Column-append the two new fields to the classification (what the old `paste`
-        # did) in pure Python — no shell, so paths with spaces/special characters are
-        # safe. The merge preserved row order, so line i of the temp file lines up with
-        # line i of the classification (headers included). Lines are split on \n only
-        # and \r is stripped, matching the old `cat | tr -d '\r'` + `paste` pipeline.
-        # The associated_gene of a novel read (one novelGene_N per read in SQANTI3-QC)
-        # is replaced by the novel gene it belongs to.
-        genes = [None] + [g if isinstance(g, str) else None for g in sample_genes]
-        with open(input_classfile, "r", newline = "\n") as _cf, \
-             open(temp_txt, "r", newline = "\n") as _tf, \
-             open(out_txt, "w", newline = "\n") as _of:
-            for i, (_cl, _tl) in enumerate(zip(_cf, _tf)):
-                _cl = _cl.replace("\r", "").rstrip("\n")
-                if i == 0:
-                    gene_col = _cl.split("\t").index("associated_gene")
-                elif genes[i] is not None:
-                    fields = _cl.split("\t")
-                    fields[gene_col] = genes[i]
-                    _cl = "\t".join(fields)
-                _of.write(_cl + "\t" + _tl.replace("\r", "").rstrip("\n") + "\n")
+        # A classification in Parquet gives a reads classification in Parquet, written one
+        # row group at a time
+        if input_classfile.endswith(".parquet"):
+            _write_parquet_reads_classification(input_classfile, out_parquet,
+                                                merged_df[["jxn_string", "jxnHash"]],
+                                                sample_genes)
+        else:
+            merged_df[["jxn_string", "jxnHash"]].to_csv(temp_txt, index = False, sep = "\t")
 
-        os.remove(ujc_txt)
-        os.remove(temp_txt)
+            # Column-append the two new fields to the classification (what the old `paste`
+            # did) in pure Python — no shell, so paths with spaces/special characters are
+            # safe. The merge preserved row order, so line i of the temp file lines up with
+            # line i of the classification (headers included). Lines are split on \n only
+            # and \r is stripped, matching the old `cat | tr -d '\r'` + `paste` pipeline.
+            # The associated_gene of a novel read (one novelGene_N per read in SQANTI3-QC)
+            # is replaced by the novel gene it belongs to.
+            genes = [None] + [g if isinstance(g, str) else None for g in sample_genes]
+            with open(input_classfile, "r", newline = "\n") as _cf, \
+                 open(temp_txt, "r", newline = "\n") as _tf, \
+                 open(out_txt, "w", newline = "\n") as _of:
+                for i, (_cl, _tl) in enumerate(zip(_cf, _tf)):
+                    _cl = _cl.replace("\r", "").rstrip("\n")
+                    if i == 0:
+                        gene_col = _cl.split("\t").index("associated_gene")
+                    elif genes[i] is not None:
+                        fields = _cl.split("\t")
+                        fields[gene_col] = genes[i]
+                        _cl = "\t".join(fields)
+                    _of.write(_cl + "\t" + _tl.replace("\r", "").rstrip("\n") + "\n")
+            os.remove(temp_txt)
+            # With --parquet, the reads classification of a text classification (one of
+            # --sqanti_dirs) is written in Parquet too
+            if getattr(args, "parquet", False):
+                write_table_parquet(out_txt, out_parquet)
+                os.remove(out_txt)
+
+        os.remove(ujc_file)
         # The reads classification replaces the QC classification. The QC outputs of
         # --sqanti_dirs are the user's.
         if not args.keep_intermediates and inputPathPrefix == outputPathPrefix:
@@ -1002,6 +1197,13 @@ def main():
     if not args.SKIPHASH and not args.QCONLY:
         make_UJC_hash(args, df)
 
+    # The tables of each sample are text or Parquet as they were written (--parquet, or QC
+    # outputs in Parquet in --sqanti_dirs): the design file names the files on disk
+    if not args.QCONLY:
+        df['classification_file'] = df['classification_file'].map(existing_table)
+        df['junction_file'] = df['junction_file'].map(existing_table)
+        df.to_csv(new_design_path, index=False)
+
     # Run plotting script directly as a function call
     if args.SKIPPLOTS or args.QCONLY:
         reads_logger.info(f"{'--qc_only' if args.QCONLY else '--skip_plots'} set: skipping "
@@ -1030,6 +1232,7 @@ def main():
         pca_tables=args.PCATABLES,
         report=args.report,
         config=config,
+        parquet=args.parquet,
         jobs=memory_capped_jobs(thread_jobs(args),
                                 [tables_memory_estimate(path, TABLES_MEMORY_PER_BYTE)
                                  for path in df['classification_file']]),

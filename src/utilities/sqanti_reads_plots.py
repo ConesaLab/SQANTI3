@@ -10,7 +10,9 @@ Created on Mon Apr 15 16:32:18 2024
 import sys
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.csv as pa_csv
+import pyarrow.parquet as pq
 import argparse
 import os
 import numpy as np
@@ -74,6 +76,7 @@ class ReadsPlotArgs:
     report: str = 'pdf'
     config: Optional[dict] = None
     jobs: int = 1
+    parquet: bool = False
 
     def cfg(self):
         """Return the config dict, loading defaults lazily if none was set."""
@@ -96,6 +99,9 @@ LOAD_CHUNK_ROWS = 1_000_000
 # sqanti3_reads.PANDAS_NA_VALUES), for the tables parsed by pyarrow
 PANDAS_NA_VALUES = ['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan', '1.#IND',
                     '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None', 'n/a', 'nan', 'null']
+# Summary tables written in Parquet with --parquet (the others stay CSV): those with a row per
+# gene, UJC or splice site of every sample
+PARQUET_TABLES = ('_gene_counts.csv', '_ujc_counts.csv', '_cv.csv', '_site_offsets.csv')
 
 # --- Shared plotting constants -------------------------------------------------
 # Colors/orders for the PDF report (render_report_pdf) and the HTML report
@@ -2244,27 +2250,161 @@ def load_sqanti_file(file,col_Lst, dtype_Dct, tolerant=False):
 
     ``Int64`` columns are parsed as plain numbers and converted afterwards:
     the C parser reads nullable integers more than twice as slowly, which on
-    junction files of millions of rows is a large part of the load."""
+    junction files of millions of rows is a large part of the load.
+
+    A table in Parquet (.parquet, written with --parquet) is read with the same columns,
+    types and missing values (_parquet_sqanti_frame)."""
     if tolerant:
-        header = pd.read_csv(file, sep="\t", nrows=0).columns
+        if str(file).endswith(".parquet"):
+            header = pq.ParquetFile(file).schema_arrow.names
+        else:
+            header = pd.read_csv(file, sep="\t", nrows=0).columns
         col_Lst = [c for c in col_Lst if c in header]
         dtype_Dct = {k: v for k, v in dtype_Dct.items() if k in col_Lst}
-    read_dtypes, int_cols = _sqanti_read_dtypes(dtype_Dct)
-    # Read LOAD_CHUNK_ROWS rows at a time: read whole, the text of a file of millions of rows
-    # is held as Python strings before it is stored, several times the memory of the table
-    chunks = []
-    for chunk in pd.read_csv(file, sep="\t", usecols=col_Lst, dtype=read_dtypes,
-                             low_memory=True, chunksize=LOAD_CHUNK_ROWS):
-        for col in int_cols:
-            chunk[col] = chunk[col].astype('Int64')
-        chunks.append(chunk)
-    if not chunks:
-        df = pd.read_csv(file, sep="\t", usecols=col_Lst, dtype=read_dtypes, low_memory=True)
-        for col in int_cols:
-            df[col] = df[col].astype('Int64')
+    if str(file).endswith(".parquet"):
+        df = _load_parquet_sqanti_file(file, col_Lst, dtype_Dct)
     else:
-        df = pd.concat(chunks) if len(chunks) > 1 else chunks[0]
+        read_dtypes, int_cols = _sqanti_read_dtypes(dtype_Dct)
+        # Read LOAD_CHUNK_ROWS rows at a time: read whole, the text of a file of millions of rows
+        # is held as Python strings before it is stored, several times the memory of the table
+        chunks = []
+        for chunk in pd.read_csv(file, sep="\t", usecols=col_Lst, dtype=read_dtypes,
+                                 low_memory=True, chunksize=LOAD_CHUNK_ROWS):
+            for col in int_cols:
+                chunk[col] = chunk[col].astype('Int64')
+            chunks.append(chunk)
+        if not chunks:
+            df = pd.read_csv(file, sep="\t", usecols=col_Lst, dtype=read_dtypes, low_memory=True)
+            for col in int_cols:
+                df[col] = df[col].astype('Int64')
+        else:
+            df = pd.concat(chunks) if len(chunks) > 1 else chunks[0]
     return df
+
+
+def _parquet_sqanti_frame(table, dtype_Dct):
+    """
+    A table read from Parquet as load_sqanti_file reads its text.
+
+    Parameters:
+    - table: pyarrow Table, the columns of the table to give
+    - dtype_Dct: dict of column -> type, as for load_sqanti_file
+
+    Returns:
+    - DataFrame with the columns of table. Columns of type 'string' are TEXT_DTYPE, with the
+      values as their text (integers as their digits, booleans as TRUE/FALSE, as SQANTI3-QC
+      writes them); the other columns of dtype_Dct have their type, and the columns not in
+      it the types pandas gives them.
+    """
+    columns = []
+    for name in table.column_names:
+        column = table[name]
+        if dtype_Dct.get(name) == 'string' and pa.types.is_boolean(column.type):
+            column = pc.if_else(column, "TRUE", "FALSE")
+        elif dtype_Dct.get(name) == 'string' and not pa.types.is_string(column.type):
+            column = pc.cast(column, pa.string())
+        columns.append(column)
+    text_columns = [name for name, column in zip(table.column_names, columns)
+                    if pa.types.is_string(column.type)]
+    result = pa.table(columns, names=table.column_names).to_pandas(
+        types_mapper=lambda pa_type: TEXT_DTYPE if pa_type == pa.string() else None)
+    for name in result.columns:
+        kind = dtype_Dct.get(name)
+        if kind is None and name in text_columns:
+            # Text read by read_csv without a type: Python strings and NaN
+            result[name] = result[name].astype(object).where(result[name].notna(), np.nan)
+        elif kind is not None and kind != 'string':
+            result[name] = result[name].astype(kind)
+
+    return result
+
+
+def _load_parquet_sqanti_file(file, col_Lst, dtype_Dct):
+    """
+    load_sqanti_file for a table in Parquet: the columns of col_Lst, in file order, with
+    the types load_sqanti_file gives from the text. Each row group is converted on its own
+    and freed, which takes a third less memory than converting the whole table at once.
+
+    Parameters:
+    - file: Parquet table
+    - col_Lst: columns to read
+    - dtype_Dct: dict of column -> type
+
+    Returns:
+    - DataFrame with a RangeIndex, as the text gives
+    """
+    parquet_file = pq.ParquetFile(file)
+    columns = [c for c in parquet_file.schema_arrow.names if c in col_Lst]
+    missing = [c for c in col_Lst if c not in columns]
+    if missing:
+        raise ValueError(f"Usecols do not match columns, columns expected but not found: "
+                         f"{missing}")
+    frames = [_parquet_sqanti_frame(parquet_file.read_row_group(i, columns=columns), dtype_Dct)
+              for i in range(parquet_file.num_row_groups)]
+    if not frames:
+        result = _parquet_sqanti_frame(parquet_file.read(columns=columns), dtype_Dct)
+    elif len(frames) == 1:
+        result = frames[0]
+    else:
+        result = pd.concat(frames, ignore_index=True)
+
+    return result
+
+
+def _parquet_chromosome_row_groups(parquet_file):
+    """
+    Row groups of each chromosome in a SQANTI3 table in Parquet, from their statistics.
+
+    Parameters:
+    - parquet_file: pyarrow ParquetFile with a 'chrom' column
+
+    Returns:
+    - Dict of chromosome -> list of (row group, first row, number of rows), in file order,
+      with the chromosomes in order of first appearance; None if a row group holds more
+      than one chromosome or has no statistics (not written by SQANTI3-QC)
+    """
+    metadata = parquet_file.metadata
+    chrom_index = parquet_file.schema_arrow.get_field_index('chrom')
+    runs = {}
+    first_row = 0
+    for i in range(metadata.num_row_groups):
+        row_group = metadata.row_group(i)
+        stats = row_group.column(chrom_index).statistics
+        if (runs is not None and row_group.num_rows > 0
+                and (stats is None or not stats.has_min_max or stats.min != stats.max)):
+            runs = None
+        if runs is not None and row_group.num_rows > 0:
+            runs.setdefault(str(stats.min), []).append((i, first_row, row_group.num_rows))
+        first_row += row_group.num_rows
+
+    return runs
+
+
+def _parquet_junction_blocks(jxn_file, col_Lst, dtype_Dct):
+    """
+    _junction_blocks for a junction table in Parquet: the row groups of each chromosome
+    (SQANTI3-QC writes one chromosome per row group) are read and converted together, with
+    their index in the whole table. A table with row groups of several chromosomes is
+    read whole and split.
+    """
+    parquet_file = pq.ParquetFile(jxn_file)
+    runs = _parquet_chromosome_row_groups(parquet_file)
+    if parquet_file.metadata.num_rows == 0:
+        yield load_sqanti_file(jxn_file, col_Lst, dtype_Dct)
+    elif runs is None:
+        whole = load_sqanti_file(jxn_file, col_Lst, dtype_Dct)
+        for chrom in pd.unique(whole['chrom']):
+            yield whole[whole['chrom'] == chrom]
+    else:
+        columns = [c for c in parquet_file.schema_arrow.names if c in col_Lst]
+        for chrom_runs in runs.values():
+            table = pa.concat_tables([parquet_file.read_row_group(i, columns=columns)
+                                      for i, _, _ in chrom_runs])
+            block = _parquet_sqanti_frame(table, dtype_Dct)
+            del table
+            block.index = np.concatenate([np.arange(first, first + n_rows)
+                                          for _, first, n_rows in chrom_runs])
+            yield block
 
 
 def _sqanti_read_dtypes(dtype_Dct):
@@ -2332,9 +2472,14 @@ def _junction_blocks(jxn_file, col_Lst, dtype_Dct):
     and converted; every column has a 'string' or numeric type in dtype_Dct): the C parser
     of pandas holds every text value of a block as a Python string before storing it, and
     with the bytes of the block that was the peak memory of the tables stage (6.5 GB on a
-    chromosome of 7.5 million junctions)."""
-    runs = _chromosome_row_runs(jxn_file)
-    if not runs:
+    chromosome of 7.5 million junctions).
+
+    A table in Parquet is read by _parquet_junction_blocks."""
+    is_parquet = str(jxn_file).endswith(".parquet")
+    runs = None if is_parquet else _chromosome_row_runs(jxn_file)
+    if is_parquet:
+        yield from _parquet_junction_blocks(jxn_file, col_Lst, dtype_Dct)
+    elif not runs:
         yield load_sqanti_file(jxn_file, col_Lst, dtype_Dct)
     else:
         _, int_cols = _sqanti_read_dtypes(dtype_Dct)
@@ -3543,18 +3688,40 @@ def proc_samples(args, design_file, ref):
 def _export_reads_tables(args, exp_factor, core_tables, alltables_tables):
     """Write the per-run summary CSVs. The synthetic ``temp_factor`` column is
     dropped in no-factor runs; the ``*_counts`` extras are written only with
-    ``--all-tables``. ``*_tables`` are (DataFrame, filename-suffix) pairs."""
+    ``--all-tables``. ``*_tables`` are (DataFrame, filename-suffix) pairs. With
+    ``--parquet`` the tables of PARQUET_TABLES are written in Parquet instead
+    (_write_summary_parquet)."""
     drop_factor = args.inFACTOR is None
 
     def _write(df, suffix):
         out = df.drop(columns=[exp_factor]) if drop_factor else df
-        out.to_csv(os.path.join(args.OUT, args.PREFIX + suffix), index=False)
+        if args.parquet and suffix in PARQUET_TABLES:
+            _write_summary_parquet(out, os.path.join(
+                args.OUT, args.PREFIX + suffix.removesuffix('.csv') + '.parquet'))
+        else:
+            out.to_csv(os.path.join(args.OUT, args.PREFIX + suffix), index=False)
 
     for df, suffix in core_tables:
         _write(df, suffix)
     if args.ALLTABLES:
         for df, suffix in alltables_tables:
             _write(df, suffix)
+
+
+def _write_summary_parquet(df, path):
+    """
+    Write a summary table in Parquet (zstd), so that pd.read_parquet reads it as pd.read_csv
+    reads its CSV: without the index or the pandas metadata, and categorical columns as
+    their values.
+
+    Parameters:
+    - df: summary table
+    - path: Parquet file to write
+    """
+    table = pa.Table.from_pandas(df, preserve_index=False).replace_schema_metadata(None)
+    columns = [pc.cast(column, column.type.value_type) if pa.types.is_dictionary(column.type)
+               else column for column in table.columns]
+    pq.write_table(pa.table(columns, names=table.column_names), path, compression='zstd')
 
 
 def prep_tables(args, ref_DF, gene_count_dfs,ujc_count_dfs,length_dfs,cv_dfs, err_dfs, fsm_dfs, ism_dfs, nic_dfs, nnc_dfs, nov_can_dfs,length_Dct, jxn_offset_dfs, completeness_dfs, site_offset_dfs, fuzz_depth_dfs, support_dfs ):
@@ -4754,7 +4921,8 @@ def run_reads_plots(
     pca_tables: bool = False,
     report: str = 'pdf',
     config: Optional[dict] = None,
-    jobs: int = 1
+    jobs: int = 1,
+    parquet: bool = False
 ):
     """
     Run the reads plotting pipeline.
@@ -4789,6 +4957,8 @@ def run_reads_plots(
         Export table for making PCA plots.
     report : str, default='pdf'
         Report format: 'pdf', 'html', or 'both'.
+    parquet : bool, default=False
+        Write the gene_counts, ujc_counts, cv and site_offsets tables in Parquet.
     """
     # Create args object (threaded explicitly through the pipeline)
     args = ReadsPlotArgs(
@@ -4806,7 +4976,8 @@ def run_reads_plots(
         PCATABLES=pca_tables,
         report=report,
         config=config,
-        jobs=jobs
+        jobs=jobs,
+        parquet=parquet
     )
 
     reads_logger.info("Starting SQANTI-reads tables and plots generation...")
